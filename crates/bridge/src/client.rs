@@ -16,7 +16,7 @@ use concord::community::{ChannelView, Membership};
 use concord::control::{FoldedControl, fold_control, seal_edition};
 use concord::grant::GrantBlocked;
 use concord::edition::{Edition, parse_edition};
-use concord::guestbook::{Coalesced, FoldedTimeout, GuestbookHistory, GuestbookOpts, MemberState, TimeoutBook, coalesce, fold_timeouts, guestbook_history};
+use concord::guestbook::{Coalesced, FoldedTimeout, GuestbookHistory, GuestbookOpts, MemberState, TimeoutBook, coalesce, fold_nicknames, fold_timeouts, guestbook_history};
 use concord::invite::{InviteBundle, parse_invite_link, resolve_bundle};
 use concord::judge::{Post, Verdict, judge_post};
 use concord::kinds::{self, Plane};
@@ -248,6 +248,8 @@ type GuestbookCell = Arc<RwLock<GuestbookBook>>;
 pub struct GuestbookView {
     pub history: GuestbookHistory,
     pub members: HashMap<String, Coalesced>,
+    /// The Nicknames members go by here (CORD-04 §10), from the live epoch.
+    pub nicknames: HashMap<String, String>,
 }
 
 /// The reading of the Guestbook last made, the fold and generation it read.
@@ -634,7 +636,15 @@ impl ConcordClient {
         {
             return Some(view.clone());
         }
-        let view = self.read_guestbook(&f, |opened, opts| GuestbookView { history: guestbook_history(opened, opts), members: coalesce(opened, opts) });
+        let timeouts = self.timeouts();
+        let cid = self.community().id();
+        let view = self.read_guestbook(&f, |opened, opts| {
+            let here: Vec<Opened> = opened.iter().filter(|e| opts.live_pk.as_ref() == Some(&e.stream_pk)).cloned().collect();
+            let nicknames = fold_nicknames(&here, now_ms(), &f.banned, &timeouts, |actor, target, citation| {
+                concord::guestbook::may_name(&f, actor, target) && (actor == target || f.citation_satisfied(&cid, actor, citation))
+            });
+            GuestbookView { history: guestbook_history(opened, opts), members: coalesce(opened, opts), nicknames }
+        });
         let view = Arc::new(view);
         *cache = Some((f, generation, view.clone()));
         Some(view)
@@ -665,6 +675,11 @@ impl ConcordClient {
     /// or when it holds nothing of theirs.
     pub fn member_state(&self, pk: &str) -> Option<MemberState> {
         self.guestbook_view()?.members.get(pk).map(|m| m.state)
+    }
+
+    /// The Nickname `pk` goes by in this community (CORD-04 §10), if any.
+    pub fn nickname(&self, pk: &str) -> Option<String> {
+        self.guestbook_view()?.nicknames.get(pk).cloned()
     }
 
     /// Publish `author`'s Guestbook Join (the primary's by default), dated
@@ -991,6 +1006,8 @@ impl ConcordClient {
             // Any member can publish Timeouts: only a moderator's are kept once
             // there is a fold to say who that is; `timeouts` prunes the rest.
             book.timeouts.hold(opened, |a| f.as_ref().is_none_or(|f| f.moderates_members(a)));
+            // A running Timeout silences its member's own Nicknames.
+            book.generation += 1;
             return None;
         }
         if book.entries.contains_key(&wrap.id) {

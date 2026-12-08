@@ -34,7 +34,7 @@ use crate::markup::{
     strip_attached_urls, upgrade_gif_embed,
 };
 use crate::net::{Prober, SafeProber};
-use crate::profiles::{ProfileResolver, fallback_profile};
+use crate::profiles::{Profile, ProfileResolver, fallback_profile};
 use crate::auto_role::Admit;
 use crate::puppets::PuppetCache;
 use crate::store::MappingStore;
@@ -319,6 +319,16 @@ impl BridgeRouter {
         tracing::debug!(channel = %link.discord_channel_id, kind, reason = %refused, "not bridging to Armada");
         self.notice_refusal(link, &refused).await;
         true
+    }
+
+    /// How an Armada member is shown on Discord: their profile, under the
+    /// Nickname they go by in this community when they have one (CORD-04 §10).
+    async fn author_profile(&self, pk: &str) -> Profile {
+        let mut profile = self.profiles.resolve(pk).await.unwrap_or_else(|_| fallback_profile(pk));
+        if let Some(nickname) = self.client.nickname(pk) {
+            profile.name = nickname;
+        }
+        profile
     }
 
     fn channel(&self, link: &ChannelLink) -> Option<ChannelView> {
@@ -653,7 +663,7 @@ impl BridgeRouter {
             return Ok(vec![]);
         }
 
-        let profile = self.profiles.resolve(author).await.unwrap_or_else(|_| fallback_profile(author));
+        let profile = self.author_profile(author).await;
         let (files, urls) = self.files_from_imeta(chat).await;
         let text = apply_custom_emoji(&concord_to_discord(&strip_attached_urls(chat.content(), &urls)), chat.tags());
         let mut parts = split_for_discord(&text, DISCORD_MAX_CHARS);
@@ -807,7 +817,7 @@ impl BridgeRouter {
             }
         }
         if parts.len() > rows.len() {
-            let profile = self.profiles.resolve(chat.author()).await.unwrap_or_else(|_| fallback_profile(chat.author()));
+            let profile = self.author_profile(chat.author()).await;
             for (i, part) in parts.iter().enumerate().skip(rows.len()) {
                 let message = WebhookMessage {
                     username: profile.name.clone(),
@@ -846,7 +856,7 @@ impl BridgeRouter {
         let Some(row) = rows.iter().find(|r| r.part_index == 0).or(rows.first()) else { return Ok(None) };
         let url = format!("https://discord.com/channels/{}/{}/{}", link.discord_guild_id, row.discord_channel_id, row.discord_message_id);
         if row.origin == Origin::Concord {
-            let profile = self.profiles.resolve(&row.author_ref).await.unwrap_or_else(|_| fallback_profile(&row.author_ref));
+            let profile = self.author_profile(&row.author_ref).await;
             // The name is a kind 0 field, so its author chooses it, and Discord
             // renders markdown in an embed description. Unescaped, a display
             // name of `[#general](https://phishing.example)` produced an

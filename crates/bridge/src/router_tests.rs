@@ -317,6 +317,23 @@ async fn refuses_to_publish_for_a_banned_puppet() {
 // ── Concord -> Discord ──────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn names_a_member_by_the_nickname_they_go_by_in_the_community() {
+    let h = harness();
+    let alice = Keys::generate();
+    let a = alice.public_key().to_hex();
+    let gb: StreamKey = h.client.community().current_guestbook_stream();
+    let nick = Rumor::new(kinds::NICKNAME, "Al", vec![vec!["p".to_string(), a.clone()]], &a, Some(now_ms() - 1_000), None);
+    h.relay.inject(concord::stream::seal_and_wrap(&nick, concord::kinds::Plane::Guestbook, &gb, &alice, Default::default()).unwrap());
+    // Read the Guestbook as a start does, and keep the harness's fold.
+    let fold = (*h.client.folded().unwrap()).clone();
+    h.client.sync_control().await.unwrap();
+    h.client.set_folded(fold);
+
+    h.router.on_concord_chat(&h.chat(&alice, kinds::MESSAGE, "hello", vec![]), &h.link).await.unwrap();
+    assert_eq!(h.sent()[0].username, "Al");
+}
+
+#[tokio::test]
 async fn mirrors_a_member_message_through_the_webhook_with_a_mapping_row() {
     let h = harness();
     let alice = Keys::generate();
