@@ -84,6 +84,47 @@ const MAX_QUEUED_CHATS: usize = 200;
 /// Minimum gap between forwarded typing signals, per direction key.
 const TYPING_THROTTLE: Duration = Duration::from_secs(4);
 
+/// The most chats held per channel, per author, and in bytes (CORD-03 §1's
+/// caps on held posts): those dated furthest from now go first.
+const HELD_PER_CHANNEL: usize = 500;
+const HELD_PER_AUTHOR: usize = 50;
+const HELD_BYTES: usize = 4 * 1024 * 1024;
+
+/// How often a router looks whether what Armada judges by moved.
+const REJUDGE_EVERY: Duration = Duration::from_secs(5);
+
+/// Chats Armada's readers hold, to judge again as the ledger, Roster or
+/// Guestbook moves (CORD-03 §1).
+#[derive(Default)]
+struct Held {
+    chats: Vec<OpenedChat>,
+    bytes: usize,
+}
+
+impl Held {
+    fn keep(&mut self, chat: &OpenedChat) {
+        if self.chats.iter().any(|c| c.rumor.id == chat.rumor.id) {
+            return;
+        }
+        self.bytes += chat.rumor.content.len();
+        self.chats.push(chat.clone());
+        let now = now_ms();
+        while self.chats.len() > HELD_PER_CHANNEL || self.bytes > HELD_BYTES || self.chats.iter().filter(|c| c.author() == chat.author()).count() > HELD_PER_AUTHOR {
+            let author_full = self.chats.iter().filter(|c| c.author() == chat.author()).count() > HELD_PER_AUTHOR;
+            let furthest = self
+                .chats
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !author_full || c.author() == chat.author())
+                .max_by_key(|(_, c)| c.ms.abs_diff(now))
+                .map(|(i, _)| i);
+            let Some(i) = furthest else { break };
+            let gone = self.chats.remove(i);
+            self.bytes -= gone.rumor.content.len();
+        }
+    }
+}
+
 /// Discord's "Missing Permissions" (50013): the bot lacks a permission the
 /// operation needed — for the bridge, almost always Manage Webhooks on the
 /// mirrored channel. A distinct error so the manager can tell the owner
@@ -178,6 +219,25 @@ pub struct BridgeRouter {
     /// Serialises inbound rumors; see [`BridgeRouter::on_concord_chat`].
     chat_queue: tokio::sync::Mutex<()>,
     queued: AtomicUsize,
+    /// What Armada holds, judged again as things move.
+    held: Mutex<Held>,
+}
+
+/// Judge `router`'s held chats again whenever its client's reading of the
+/// Control Plane or the Guestbook moves, for as long as the router lives.
+pub fn rejudge_on_change(router: std::sync::Weak<BridgeRouter>, link: ChannelLink) -> crate::client::TaskGuard {
+    crate::client::TaskGuard::spawn(async move {
+        let mut seen = router.upgrade().map(|r| r.client.reading_mark());
+        loop {
+            tokio::time::sleep(REJUDGE_EVERY).await;
+            let Some(router) = router.upgrade() else { return };
+            let mark = router.client.reading_mark();
+            if seen != Some(mark) && router.holds() {
+                router.rejudge_held(&link).await;
+            }
+            seen = Some(mark);
+        }
+    })
 }
 
 fn first_tag_value<'a>(tags: &'a [Vec<String>], name: &str) -> Option<&'a str> {
@@ -209,7 +269,24 @@ impl BridgeRouter {
             last_typing: Mutex::default(),
             chat_queue: tokio::sync::Mutex::new(()),
             queued: AtomicUsize::new(0),
+            held: Mutex::default(),
         }
+    }
+
+    /// Judge what Armada held again: what stands now is mirrored as a late
+    /// arrival (CORD-03 §1), what doesn't stays held, and a banned author's
+    /// is let go.
+    pub async fn rejudge_held(&self, link: &ChannelLink) {
+        let held = std::mem::take(&mut *self.held.lock().unwrap_or_else(|e| e.into_inner()));
+        for chat in held.chats {
+            if let Err(error) = self.on_concord_chat(&chat, link).await {
+                tracing::debug!(rumor = %&chat.rumor_id()[..8], error = %format!("{error:#}"), "a held post failed");
+            }
+        }
+    }
+
+    fn holds(&self) -> bool {
+        !self.held.lock().unwrap_or_else(|e| e.into_inner()).chats.is_empty()
     }
 
     pub fn client(&self) -> &Arc<ConcordClient> {
@@ -640,6 +717,11 @@ impl BridgeRouter {
         };
         if let Some(verdict) = judged {
             tracing::debug!(rumor = %&chat.rumor_id()[..8], ?verdict, "not mirroring a post Armada doesn't show");
+            // Held, not collapsed: it may stand once the ledger, Roster or
+            // Guestbook moves. Signals of the moment are dropped (CORD-03 §1).
+            if verdict == Verdict::Held && chat.kind() != kinds::TYPING {
+                self.held.lock().unwrap_or_else(|e| e.into_inner()).keep(chat);
+            }
             return Ok(vec![]);
         }
         match chat.kind() {

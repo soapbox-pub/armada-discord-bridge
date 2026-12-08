@@ -466,6 +466,46 @@ async fn a_read_only_channel_mirrors_only_what_its_ledger_stands_behind() {
     assert_eq!(h.router.on_concord_chat(&from_owner, &h.link).await.unwrap().len(), 1);
 }
 
+#[test]
+fn what_is_held_keeps_to_its_caps_letting_the_furthest_from_now_go_first() {
+    let now = now_ms();
+    let chat = |author: &Keys, ms: u64| {
+        let rumor = Rumor::new(kinds::MESSAGE, "x", vec![], &author.public_key().to_hex(), Some(ms), None);
+        OpenedChat { ms, rumor, channel_id_hex: "c".into(), epoch: 0, writer_epoch: None }
+    };
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let mut held = super::Held::default();
+    for i in 0..60u64 {
+        held.keep(&chat(&alice, now - i * 1_000));
+    }
+    held.keep(&chat(&bob, now));
+    let by = |k: &Keys| held.chats.iter().filter(|c| c.author() == k.public_key().to_hex()).count();
+    assert_eq!((by(&alice), by(&bob)), (super::HELD_PER_AUTHOR, 1));
+    assert!(held.chats.iter().all(|c| now - c.ms < 50_000), "the furthest from now went first");
+}
+
+#[tokio::test]
+async fn a_held_post_is_mirrored_once_the_fold_stands_behind_it() {
+    let h = harness();
+    h.restrict();
+    let bob = Keys::generate();
+    let held = h.chat(&bob, kinds::MESSAGE, "held for now", vec![]);
+    assert!(h.router.on_concord_chat(&held, &h.link).await.unwrap().is_empty());
+    h.router.rejudge_held(&h.link).await;
+    assert!(h.sent().is_empty(), "nothing moved, so it is still held");
+
+    // Bob is made a channel manager, whose posts stand (CORD-03 §1).
+    let mut f = (*h.client.folded().unwrap()).clone();
+    let role = hex::encode([5u8; 32]);
+    f.roster.roles.push(Role::new(&role, "Managers", 2, perm::MANAGE_CHANNELS, RoleScope::Server));
+    f.roster.grants.push(MemberGrant { member: bob.public_key().to_hex(), role_ids: vec![role], control_wrap: None });
+    h.client.set_folded(f);
+    h.router.rejudge_held(&h.link).await;
+    assert_eq!(h.sent().iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["held for now"], "a late arrival");
+    h.router.rejudge_held(&h.link).await;
+    assert_eq!(h.sent().len(), 1, "and only once");
+}
+
 #[tokio::test]
 async fn a_private_armada_channel_on_ranked_roles_takes_nothing_from_puppets() {
     let h = harness();

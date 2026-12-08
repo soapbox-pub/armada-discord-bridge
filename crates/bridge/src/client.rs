@@ -677,6 +677,13 @@ impl ConcordClient {
         self.guestbook_view()?.members.get(pk).map(|m| m.state)
     }
 
+    /// What posts are judged by, as a mark that moves whenever it does: the
+    /// fold this client reads, and the Guestbook's entries.
+    pub fn reading_mark(&self) -> (usize, u64) {
+        let fold = self.folded().map_or(0, |f| Arc::as_ptr(&f) as usize);
+        (fold, self.guestbook.read().unwrap_or_else(|e| e.into_inner()).generation)
+    }
+
     /// The Nickname `pk` goes by in this community (CORD-04 §10), if any.
     pub fn nickname(&self, pk: &str) -> Option<String> {
         self.guestbook_view()?.nicknames.get(pk).cloned()

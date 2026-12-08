@@ -314,6 +314,8 @@ struct Running {
     attachment: Mutex<Option<Attachment>>,
     /// Follows a private channel's rotations and deliveries while running.
     key_watch: Mutex<Option<TaskGuard>>,
+    /// Judges again what Armada held, as what it's judged by moves.
+    rejudge: Mutex<Option<TaskGuard>>,
 }
 
 impl Running {
@@ -335,6 +337,7 @@ impl Running {
     fn halt(&self) {
         self.attachment.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.key_watch.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.rejudge.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -1018,6 +1021,7 @@ impl BridgeManager {
             router: RwLock::new(None),
             attachment: Mutex::new(None),
             key_watch: Mutex::new(None),
+            rejudge: Mutex::new(None),
         });
         self.attach_chat(&rb, &channel);
 
@@ -1505,7 +1509,9 @@ impl BridgeManager {
             SelfIds { application_id: adapter.application_id(), webhook_ids: adapter.own_webhook_ids() },
             router_options,
         );
-        *rb.router.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(router));
+        let router = Arc::new(router);
+        *rb.rejudge.lock().unwrap_or_else(|e| e.into_inner()) = Some(bridge::router::rejudge_on_change(Arc::downgrade(&router), rb.link.clone()));
+        *rb.router.write().unwrap_or_else(|e| e.into_inner()) = Some(router);
         lock(&self.by_discord_channel).insert(rb.link.discord_channel_id.clone(), rb.id.clone());
         let (me, rb) = (self.arc(), rb.clone());
         tokio::spawn(async move {
