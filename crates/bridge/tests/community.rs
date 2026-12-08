@@ -268,6 +268,36 @@ fn refound_by(w: &World, rotator: &Keys, from: &Membership, recipients: &[&Keys]
 }
 
 #[tokio::test]
+async fn a_kick_of_a_running_bridge_is_reported_and_only_that_one() {
+    use concord::guestbook::MemberState;
+    use concord::kinds::{self, Plane};
+    let w = world();
+    let general = concord::random32();
+    w.channel(general, "general", false);
+    let rt = w.open(Arc::default()).await;
+    let kicked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = kicked.clone();
+    rt.set_on_kicked(Arc::new(move |id| seen.lock().unwrap().push(id)));
+
+    let (a, b) = (Keys::generate(), Keys::generate());
+    let ca = rt.client_for(w.community.clone(), a.clone());
+    let cb = rt.client_for(w.community.clone(), b.clone());
+    let (_, on_a) = inbox();
+    let (_, on_b) = inbox();
+    let _a = rt.attach("a", ca.clone(), ca.channel(&hex::encode(general)).unwrap(), on_a);
+    let _b = rt.attach("b", cb.clone(), cb.channel(&hex::encode(general)).unwrap(), on_b);
+    assert!(ca.ensure_joined(bridge::client::now_ms(), None).await.unwrap());
+    assert!(cb.ensure_joined(bridge::client::now_ms(), None).await.unwrap());
+
+    // The owner kicks A, after it joined.
+    let tags = vec![vec!["p".to_string(), a.public_key().to_hex()]];
+    let kick = concord::rumor::Rumor::new(kinds::KICK, String::new(), tags, &w.owner.public_key().to_hex(), Some(bridge::client::now_ms() + 1_000), None);
+    w.relay.inject(concord::stream::seal_and_wrap(&kick, Plane::Guestbook, &w.community.current_guestbook_stream(), &w.owner, Default::default()).unwrap());
+    eventually("A to be reported", || kicked.lock().unwrap().as_slice() == ["a"]).await;
+    assert_eq!(cb.member_state(&b.public_key().to_hex()), Some(MemberState::Join));
+}
+
+#[tokio::test]
 async fn a_refounding_while_running_moves_each_kept_bridge_and_the_shared_fold_and_pauses_the_one_left_out() {
     let w = world();
     let general = concord::random32();

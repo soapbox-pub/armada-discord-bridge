@@ -26,6 +26,7 @@ use bridge::store::{MappingStore, PgMappingStore};
 use bridge::transform::parse_bot_command;
 use bridge::types::{ChannelLink, DiscordInboundMessage, DiscordMessageDelete, DiscordReaction};
 use concord::community::{ChannelView, Membership, RootVerdict};
+use concord::guestbook::MemberState;
 use concord::invite::{invite_delivery_relays, parse_invite_link, stock_relays};
 use concord::roles::perm;
 use deadpool_postgres::Pool;
@@ -230,6 +231,18 @@ pub struct RefoundedOut;
 
 const REFOUNDED_OUT_DETAIL: &str =
     "A Refounding in the Armada community left this bridge out (a moderator removed it). Re-invite the bridge in Armada, then resume it.";
+
+/// A moderator kicked this bridge's identity from its Armada community. A
+/// Kick isn't a ban: the bridge may join again, but only when its operator
+/// resumes it, since joining on its own would undo the Kick at every start.
+#[derive(Debug, thiserror::Error)]
+#[error("an Armada moderator removed this bridge from its community")]
+pub struct KickedOut;
+
+const KICKED: &str = "kicked";
+const KICKED_DETAIL: &str = "An Armada moderator removed this bridge from the community. Resume it to have it join again.";
+/// `options` key set by a resume of a bridge paused for a Kick: its next start joins again.
+const REJOIN: &str = "rejoin";
 
 /// `options` keys marking a pause the portal made, not a person. Only such a
 /// pause is ever lifted automatically; any other stop clears them.
@@ -883,6 +896,22 @@ impl BridgeManager {
         .await?;
         // This bridge's keys only: see bridge::community on why they are never pooled.
         let client = community.runtime.client_for(intake.community, primary.clone());
+        // A moderator's Kick stands until the bridge is let back in, which
+        // only its operator's resume does (CORD-02 §5).
+        let rejoin = row.options.get(REJOIN).and_then(Value::as_bool) == Some(true);
+        if client.member_state(&client.primary_pk()) == Some(MemberState::Kick) {
+            if !rejoin {
+                return Err(KickedOut.into());
+            }
+            stage("joining the community again", STAGE_RELAY, client.rejoin(now_ms(), None)).await?;
+            tracing::info!(bridge = %row.bridge_id, "joined the community again after a Kick, on its operator's resume");
+        }
+        if rejoin {
+            stage("waiting for a database connection", STAGE_DB, async { Ok(self.pool.get().await?) })
+                .await?
+                .execute("UPDATE bridges SET options = options - $2 WHERE bridge_id = ($1::text)::uuid", &[&row.bridge_id, &REJOIN])
+                .await?;
+        }
 
         let channel_id = row.concord_channel_id.as_deref().context("bridge has no concord channel")?;
         // The shared fold is live, but only as live as the last edition to
@@ -962,7 +991,7 @@ impl BridgeManager {
                 }
                 let commands = bridge_commands();
                 let _ = tokio::join!(
-                    client.publish_join(now_ms(), None),
+                    client.ensure_joined(now_ms(), None),
                     client.publish_dm_relays(&primary, &relays_list),
                     client.publish_profile(&primary, &profile),
                     client.publish_manifest(&commands),
@@ -1117,6 +1146,15 @@ impl BridgeManager {
                 tokio::spawn(async move {
                     if let Err(error) = me.stop(&bridge_id, "paused", Some(REFOUNDED_OUT_DETAIL)).await {
                         tracing::error!(bridge = %bridge_id, error = %format!("{error:#}"), "could not pause a bridge a Refounding removed");
+                    }
+                });
+            }));
+            let me = self.me.clone();
+            runtime.set_on_kicked(Arc::new(move |bridge_id: String| {
+                let Some(me) = me.upgrade() else { return };
+                tokio::spawn(async move {
+                    if let Err(error) = me.pause_kicked(&bridge_id).await {
+                        tracing::error!(bridge = %bridge_id, error = %format!("{error:#}"), "could not pause a bridge a moderator kicked");
                     }
                 });
             }));
@@ -1548,12 +1586,18 @@ impl BridgeManager {
         } else {
             "active"
         };
+        // Resuming a bridge a moderator kicked is letting it back in: its
+        // next start joins again.
+        let rejoin = row.status == "paused" && row.options.get(PAUSED_FOR).and_then(Value::as_str) == Some(KICKED);
         self.pool
             .get()
             .await?
             .execute(
-                "UPDATE bridges SET status = $2, options = options - 'pausedFor' - 'resumeTo', updated_at = now() WHERE bridge_id = ($1::text)::uuid",
-                &[&bridge_id, &next],
+                "UPDATE bridges SET status = $2,
+                   options = (options - 'pausedFor' - 'resumeTo') || CASE WHEN $3 THEN jsonb_build_object($4::text, true) ELSE '{}'::jsonb END,
+                   updated_at = now()
+                 WHERE bridge_id = ($1::text)::uuid",
+                &[&bridge_id, &next, &rejoin, &REJOIN],
             )
             .await?;
         let fresh = bridge_by_id(&self.pool, bridge_id).await?.context("no such bridge")?;
@@ -1591,6 +1635,12 @@ impl BridgeManager {
                         tracing::error!(bridge = %row.bridge_id, error = %format!("{error:#}"), "could not pause a bridge a Refounding removed");
                     }
                 }
+                Err(error) if error.is::<KickedOut>() => {
+                    tracing::warn!(bridge = %row.bridge_id, "a moderator kicked this bridge; pausing");
+                    if let Err(error) = self.pause_kicked(&row.bridge_id).await {
+                        tracing::error!(bridge = %row.bridge_id, error = %format!("{error:#}"), "could not pause a bridge a moderator kicked");
+                    }
+                }
                 Err(error) if error.is::<GatewayUnavailable>() => {
                     // Not a start failure: the community is fine, the local
                     // gateway is down. Retry without touching the sever streak.
@@ -1607,6 +1657,31 @@ impl BridgeManager {
                 }
             }
         })
+    }
+
+    /// Pause a bridge a moderator kicked, marked as such so its operator's
+    /// resume has it join again, as it was (pending or active).
+    pub async fn pause_kicked(&self, bridge_id: &str) -> anyhow::Result<()> {
+        let live = lock(&self.running).get(bridge_id).map(|rb| rb.status());
+        let was = match live {
+            Some(LiveStatus::PendingConfirm) => "pending_confirm",
+            Some(_) => "active",
+            None => match bridge_by_id(&self.pool, bridge_id).await? {
+                Some(row) if row.status == "pending_confirm" => "pending_confirm",
+                _ => "active",
+            },
+        };
+        self.stop(bridge_id, "paused", Some(KICKED_DETAIL)).await?;
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE bridges SET options = (options - 'startFailedAt') || jsonb_build_object($2::text, $3::text, $4::text, $5::text)
+                 WHERE bridge_id = ($1::text)::uuid",
+                &[&bridge_id, &PAUSED_FOR, &KICKED, &RESUME_TO, &was],
+            )
+            .await?;
+        Ok(())
     }
 
     /// Pause a bridge whose Discord server the bot is no longer in, marked as
@@ -1982,6 +2057,31 @@ mod tests {
         assert!(status_of(&pool, &pending).await.1.get(RESUME_TO).is_none());
         assert_eq!(status_of(&pool, &by_hand).await.0, "paused");
         assert_eq!(status_of(&pool, &taken).await.0, "paused", "the newer link keeps the channel");
+
+        pool.get().await.unwrap().execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_kicked_bridge_joins_again_only_when_its_operator_resumes_it() {
+        let Some(pool) = test_pool().await else { return };
+        let mgr = BridgeManager::new(pool.clone(), env());
+        let guild = format!("8{}", std::process::id());
+        let kicked = insert_bridge(&pool, &guild, &format!("{guild}1"), "pending_confirm").await;
+        let by_hand = insert_bridge(&pool, &guild, &format!("{guild}2"), "active").await;
+
+        mgr.pause_kicked(&kicked).await.unwrap();
+        let (status, options) = status_of(&pool, &kicked).await;
+        assert_eq!((status.as_str(), options[PAUSED_FOR].as_str(), options[RESUME_TO].as_str()), ("paused", Some(KICKED), Some("pending_confirm")));
+        mgr.resume(&kicked).await.unwrap();
+        let (status, options) = status_of(&pool, &kicked).await;
+        assert_eq!(status, "pending_confirm", "still owed its in-channel confirm");
+        assert_eq!(options.get(REJOIN), Some(&Value::Bool(true)), "its next start joins again");
+        assert!(options.get(PAUSED_FOR).is_none());
+
+        // Resuming any other pause lets nobody back in.
+        mgr.stop(&by_hand, "paused", None).await.unwrap();
+        mgr.resume(&by_hand).await.unwrap();
+        assert!(status_of(&pool, &by_hand).await.1.get(REJOIN).is_none());
 
         pool.get().await.unwrap().execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
     }

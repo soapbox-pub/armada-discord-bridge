@@ -64,6 +64,8 @@ pub struct CommunityRuntime {
     refound: Arc<Notify>,
     /// Told the id of each attached bridge a Refounding removed.
     on_excluded: Mutex<Option<ExcludedHandler>>,
+    /// Told the id of each attached bridge a moderator kicked.
+    on_kicked: Mutex<Option<ExcludedHandler>>,
     /// What each base rotation address held when last fetched for a start.
     base_wraps: tokio::sync::Mutex<HashMap<PublicKey, (std::time::Instant, Vec<Event>)>>,
     tasks: Mutex<Vec<TaskGuard>>,
@@ -117,9 +119,16 @@ impl CommunityRuntime {
             control_sub: Mutex::new(None),
             refound: Arc::default(),
             on_excluded: Mutex::new(None),
+            on_kicked: Mutex::new(None),
             base_wraps: tokio::sync::Mutex::default(),
             tasks: Mutex::default(),
         });
+        let weak = Arc::downgrade(&rt);
+        rt.control.set_on_kick(Arc::new(move |kick| {
+            if let Some(rt) = weak.upgrade() {
+                rt.on_kick(kick);
+            }
+        }));
         rt.restart_control();
         let (weak, notify) = (Arc::downgrade(&rt), rt.resubscribe.clone());
         let resubscriber = TaskGuard::spawn(async move {
@@ -161,6 +170,30 @@ impl CommunityRuntime {
     /// Who to tell when a Refounding removes an attached bridge.
     pub fn set_on_excluded(&self, handler: ExcludedHandler) {
         *lock(&self.on_excluded) = Some(handler);
+    }
+
+    /// Who to tell when a moderator kicks an attached bridge.
+    pub fn set_on_kicked(&self, handler: ExcludedHandler) {
+        *lock(&self.on_kicked) = Some(handler);
+    }
+
+    /// A Kick arrived: each attached bridge whose identity it names, and which
+    /// it removed as the Guestbook stands (authorized, and not followed by a
+    /// Join of its own), is reported.
+    fn on_kick(&self, kick: &concord::stream::Opened) {
+        let Some(target) = kick.rumor.tag_value("p").map(str::to_lowercase) else { return };
+        let kicked: Vec<String> = lock(&self.members)
+            .iter()
+            .filter(|(_, m)| m.client.primary_pk() == target && m.client.member_state(&target) == Some(concord::guestbook::MemberState::Kick))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let handler = lock(&self.on_kicked).clone();
+        for id in kicked {
+            tracing::warn!(bridge = %id, "a moderator kicked this bridge from its community");
+            if let Some(handler) = &handler {
+                handler(id);
+            }
+        }
     }
 
     /// A Refounding landed: each attached bridge follows it with its own
