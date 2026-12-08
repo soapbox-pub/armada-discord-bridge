@@ -16,7 +16,7 @@ use concord::community::{ChannelView, Membership};
 use concord::control::{FoldedControl, fold_control, seal_edition};
 use concord::grant::GrantBlocked;
 use concord::edition::{Edition, parse_edition};
-use concord::guestbook::{FoldedTimeout, TimeoutBook, fold_timeouts};
+use concord::guestbook::{Coalesced, FoldedTimeout, GuestbookHistory, GuestbookOpts, MemberState, TimeoutBook, coalesce, fold_timeouts, guestbook_history};
 use concord::invite::{InviteBundle, parse_invite_link, resolve_bundle};
 use concord::judge::{Post, Verdict, judge_post};
 use concord::kinds::{self, Plane};
@@ -226,18 +226,41 @@ pub type FoldHandler = Arc<dyn Fn(Arc<FoldedControl>) + Send + Sync>;
 /// The latest Control Plane fold, shareable between clients of one community.
 type FoldCell = Arc<RwLock<Option<Arc<FoldedControl>>>>;
 
-/// The Guestbook's Timeout rumors seen so far, shared like the fold. Kept raw:
-/// whether one counts is judged against the Roster as it stands (CORD-04 §8).
-type TimeoutCell = Arc<RwLock<TimeoutBook>>;
+/// The Guestbook as read, shared like the fold: its Timeouts, kept raw since
+/// whether one counts is judged against the Roster as it stands (CORD-04 §8),
+/// and every other entry, which says who is a member and when one was away
+/// (CORD-02 §5), as restricted Channels judge posts by (CORD-03 §1).
+#[derive(Default)]
+struct GuestbookBook {
+    timeouts: TimeoutBook,
+    entries: HashMap<EventId, Opened>,
+    /// A whole read held it. Until one has, membership isn't judged, as
+    /// Armada judges with its Guestbook unread.
+    whole: bool,
+    /// Moves with every entry taken, for each client's reading of it.
+    generation: u64,
+}
+
+type GuestbookCell = Arc<RwLock<GuestbookBook>>;
+
+/// The Guestbook as one client reads it against one fold: each member's
+/// entries in order, and their final state.
+pub struct GuestbookView {
+    pub history: GuestbookHistory,
+    pub members: HashMap<String, Coalesced>,
+}
+
+/// The reading of the Guestbook last made, the fold and generation it read.
+type GuestbookCache = std::sync::Mutex<Option<(Arc<FoldedControl>, u64, Arc<GuestbookView>)>>;
+
+/// Told of each Kick the live Guestbook takes.
+pub type KickHandler = Arc<dyn Fn(&Opened) + Send + Sync>;
 
 /// How long a key watcher lets a rotation's chunks land before reading it.
 const KEY_SETTLE: Duration = Duration::from_millis(750);
 
 /// A shared fold and this client's keyed reading of it (see `folded`).
 type KeyedCache = std::sync::Mutex<Option<(Arc<FoldedControl>, Arc<FoldedControl>)>>;
-
-/// Timeouts run at most 28 days, so older Guestbook entries can't hold one.
-const TIMEOUT_LOOKBACK_SECS: u64 = 28 * 24 * 60 * 60;
 
 /// One entry of the kind-10304 command manifest (Armada's draft bot NIP).
 pub struct BotCommand {
@@ -262,7 +285,9 @@ pub struct ConcordClient {
     primary: Keys,
     folded: FoldCell,
     keyed: KeyedCache,
-    timeouts: TimeoutCell,
+    guestbook: GuestbookCell,
+    guestbook_view: GuestbookCache,
+    on_kick: RwLock<Option<KickHandler>>,
     /// Every identity's writer keys for restricted Channels (CORD-03 §1).
     writers: RwLock<WriterBook>,
     /// Held while the access plane is read, so a burst reads it once.
@@ -284,7 +309,9 @@ impl ConcordClient {
             primary,
             folded: FoldCell::default(),
             keyed: KeyedCache::default(),
-            timeouts: TimeoutCell::default(),
+            guestbook: GuestbookCell::default(),
+            guestbook_view: GuestbookCache::default(),
+            on_kick: RwLock::default(),
             writers: RwLock::default(),
             writer_read: tokio::sync::Mutex::default(),
             synced: RwLock::default(),
@@ -303,7 +330,9 @@ impl ConcordClient {
             primary,
             folded: with.folded.clone(),
             keyed: KeyedCache::default(),
-            timeouts: with.timeouts.clone(),
+            guestbook: with.guestbook.clone(),
+            guestbook_view: GuestbookCache::default(),
+            on_kick: RwLock::default(),
             writers: RwLock::default(),
             writer_read: tokio::sync::Mutex::default(),
             synced: RwLock::default(),
@@ -319,8 +348,10 @@ impl ConcordClient {
     pub fn set_community(&self, community: Membership) {
         debug_assert_eq!(community.community_id, self.community().community_id);
         *self.community.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(community);
-        // The creators a keyed fold opened depend on the keys held.
+        // The creators a keyed fold opened depend on the keys held, and the
+        // Guestbook's reading on the roots.
         *self.keyed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.guestbook_view.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// The writer keys the primary holds.
@@ -348,7 +379,9 @@ impl ConcordClient {
         let cid = self.community().id();
         let me = author.public_key().to_hex();
         let held = self.held_writers_of(&me);
-        if let Some(w) = usable_writer(&f, &cid, channel_id_hex, &me, kind, &held, None) {
+        let guestbook = self.guestbook_view();
+        let history = guestbook.as_deref().map(|g| &g.history);
+        if let Some(w) = usable_writer(&f, &cid, channel_id_hex, &me, kind, &held, history) {
             return Some(w);
         }
         let mut book = self.writers.write().unwrap_or_else(|e| e.into_inner());
@@ -358,7 +391,7 @@ impl ConcordClient {
         }
         let held = book.held.entry(me.clone()).or_default();
         held.extend(taken);
-        usable_writer(&f, &cid, channel_id_hex, &me, kind, held, None)
+        usable_writer(&f, &cid, channel_id_hex, &me, kind, held, history)
     }
 
     /// Read a restricted Channel's writer deliveries again if `author` is
@@ -484,10 +517,11 @@ impl ConcordClient {
     /// CONTROL_REFOLD of it arriving. A start that misses a channel this way
     /// re-folds once, then retries on backoff.
     ///
-    /// The Guestbook's Timeouts ride the same query. Catch-up backfill runs
-    /// on this first fold, before the live subscription has delivered
-    /// anything, so without them a timed-out member's posts from while the
-    /// bridge was down were mirrored.
+    /// The Guestbook rides the same read, whole: catch-up backfill runs on
+    /// this first fold, before the live subscription has delivered anything,
+    /// so without its Timeouts a timed-out member's posts from while the
+    /// bridge was down were mirrored, and a departure is judged from any time
+    /// since the member's first window (CORD-03 §1).
     pub async fn sync_control(&self) -> anyhow::Result<Arc<FoldedControl>> {
         let (guestbook, guestbook_filter) = self.guestbook_filter();
         // Paged, and each filter on its own: a Community past a relay's REQ
@@ -498,13 +532,16 @@ impl ConcordClient {
         let (control, guestbook_wraps) = tokio::try_join!(query_all_settled(relays, self.control_filter()), query_all_settled(relays, guestbook_filter))?;
         let mut seen = std::collections::HashSet::new();
         let wraps: Vec<Event> = control.into_iter().chain(guestbook_wraps).filter(|e| seen.insert(e.id)).collect();
-        let (timeouts, control): (Vec<Event>, Vec<Event>) = wraps.into_iter().partition(|w| guestbook.iter().any(|s| s.pk == w.pubkey));
-        for wrap in &timeouts {
-            self.take_timeout(wrap, &guestbook);
-        }
+        let (entries, control): (Vec<Event>, Vec<Event>) = wraps.into_iter().partition(|w| guestbook.iter().any(|s| s.pk == w.pubkey));
         let synced: HashMap<EventId, Edition> = control.iter().filter_map(|w| Some((w.id, self.open_editions(std::slice::from_ref(w)).pop()?))).collect();
         let folded = self.fold(&synced.values().cloned().collect::<Vec<_>>());
         *self.synced.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(synced);
+        for wrap in &entries {
+            self.take_guestbook(wrap, &guestbook);
+        }
+        let mut book = self.guestbook.write().unwrap_or_else(|e| e.into_inner());
+        book.whole = true;
+        book.generation += 1;
         Ok(folded)
     }
 
@@ -557,9 +594,9 @@ impl ConcordClient {
     pub fn timeouts(&self) -> HashMap<String, FoldedTimeout> {
         let Some(f) = self.folded() else { return HashMap::new() };
         let opened: Vec<Opened> = {
-            let mut book = self.timeouts.write().unwrap_or_else(|e| e.into_inner());
-            book.prune(|a| f.moderates_members(a));
-            book.rumors()
+            let mut book = self.guestbook.write().unwrap_or_else(|e| e.into_inner());
+            book.timeouts.prune(|a| f.moderates_members(a));
+            book.timeouts.rumors()
         };
         let cid = self.community().id();
         fold_timeouts(&opened, now_ms(), &f.owner, &f.banned, |actor, target, citation| {
@@ -573,7 +610,97 @@ impl ConcordClient {
         let Some(f) = self.folded() else { return Verdict::Stands };
         let post = Post { author: chat.author(), kind: chat.kind(), ms: chat.ms, edited_ms: None, tags: chat.tags() };
         let public_until = self.community().public_until(&f, &chat.channel_id_hex);
-        judge_post(&f, &self.community().id(), &chat.channel_id_hex, post, &self.timeouts(), None, now_ms(), public_until)
+        let guestbook = self.guestbook_view();
+        judge_post(&f, &self.community().id(), &chat.channel_id_hex, post, &self.timeouts(), guestbook.as_deref().map(|g| &g.history), now_ms(), public_until)
+    }
+
+    /// The Guestbook read against the fold as this client reads it (CORD-02
+    /// §5): each member's entries and final state, a Kick or a departure
+    /// judged as the Roster stands. `None` until a whole read held it. Cached
+    /// per fold and per entry taken: every judged post reads it.
+    pub fn guestbook_view(&self) -> Option<Arc<GuestbookView>> {
+        let f = self.folded()?;
+        let generation = {
+            let book = self.guestbook.read().unwrap_or_else(|e| e.into_inner());
+            if !book.whole {
+                return None;
+            }
+            book.generation
+        };
+        let mut cache = self.guestbook_view.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((from, at, view)) = cache.as_ref()
+            && Arc::ptr_eq(from, &f)
+            && *at == generation
+        {
+            return Some(view.clone());
+        }
+        let view = self.read_guestbook(&f, |opened, opts| GuestbookView { history: guestbook_history(opened, opts), members: coalesce(opened, opts) });
+        let view = Arc::new(view);
+        *cache = Some((f, generation, view.clone()));
+        Some(view)
+    }
+
+    /// `read` over every Guestbook entry held, with how this Community's
+    /// Guestbook is read against `f`.
+    fn read_guestbook<R>(&self, f: &FoldedControl, read: impl FnOnce(&[Opened], &GuestbookOpts) -> R) -> R {
+        let opened: Vec<Opened> = self.guestbook.read().unwrap_or_else(|e| e.into_inner()).entries.values().cloned().collect();
+        let community = self.community();
+        let cid = community.id();
+        let can_kick = |actor: &str, target: &str, citation: Option<&concord::edition::Citation>, _ms: u64| f.may_kick(actor, target) && f.citation_satisfied(&cid, actor, citation);
+        let may_rotate = |pk: &str| pk == f.owner || (!f.banned.contains(pk) && f.roster.has(pk, perm::BAN));
+        let (snapshot_authority_of, unrecorded) = community.guestbook_authorities();
+        let opts = GuestbookOpts {
+            now_ms: now_ms(),
+            banned: &f.banned,
+            can_kick: &can_kick,
+            snapshot_authority_of,
+            unrecorded,
+            may_rotate: &may_rotate,
+            live_pk: Some(community.current_guestbook_stream().pk_hex()),
+        };
+        read(&opened, &opts)
+    }
+
+    /// `pk`'s standing in the Guestbook read whole: `None` while it's unread,
+    /// or when it holds nothing of theirs.
+    pub fn member_state(&self, pk: &str) -> Option<MemberState> {
+        self.guestbook_view()?.members.get(pk).map(|m| m.state)
+    }
+
+    /// Publish `author`'s Guestbook Join (the primary's by default), dated
+    /// `ms`, unless a state of theirs stands in the Guestbook read whole: never
+    /// over a Join, and never over a moderator's Kick, which stands until
+    /// they're let back in. One a Refounding's snapshot left out is restored
+    /// at its cut, so two instances write one rumor (CORD-02 §5). Unread, it
+    /// joins. Returns whether it published.
+    pub async fn ensure_joined(&self, ms: u64, author: Option<&Keys>) -> anyhow::Result<bool> {
+        let author = author.unwrap_or(&self.primary);
+        let pk = author.public_key().to_hex();
+        let state = self.member_state(&pk);
+        if matches!(state, Some(MemberState::Join | MemberState::Kick)) {
+            return Ok(false);
+        }
+        let ms = match (state, self.folded()) {
+            (Some(MemberState::Refounded), Some(f)) => {
+                self.read_guestbook(&f, |opened, opts| concord::guestbook::join_to_restore(opened, opts, &pk, &f.owner)).unwrap_or(ms)
+            }
+            _ => ms,
+        };
+        self.rejoin(ms, Some(author)).await?;
+        Ok(true)
+    }
+
+    /// Publish `author`'s Join whatever stands, and hold it as read: how a
+    /// member a moderator kicked comes back, when someone lets them.
+    pub async fn rejoin(&self, ms: u64, author: Option<&Keys>) -> anyhow::Result<()> {
+        let wrap = self.publish_join(ms, author).await?;
+        self.take_guestbook(&wrap, &self.community().guestbook_streams());
+        Ok(())
+    }
+
+    /// Who to tell of each Kick the live Guestbook takes.
+    pub fn set_on_kick(&self, handler: KickHandler) {
+        *self.on_kick.write().unwrap_or_else(|e| e.into_inner()) = Some(handler);
     }
 
     /// Why a write of `kind` by `author` would not stand in this Channel, if it
@@ -587,6 +714,11 @@ impl ConcordClient {
         let pk = author.public_key().to_hex();
         if f.banned.contains(&pk) {
             return Some(PostRefused { reason: "this member is banned from the Armada community", channel_wide: false, awaiting: false });
+        }
+        // A Kick stands until they're let back in: their puppet isn't joined
+        // again, and what it would post isn't sent.
+        if self.member_state(&pk) == Some(MemberState::Kick) {
+            return Some(PostRefused { reason: "an Armada moderator removed this member from the community", channel_wide: false, awaiting: false });
         }
         let ledger = f.restricting_ledger(&channel.id_hex);
         // A writer posts at the writer address; the owner and a manager's posts
@@ -840,27 +972,33 @@ impl ConcordClient {
         Ok((chats, newest))
     }
 
-    /// The Guestbook's address set and the filter reading its Timeouts (kind
-    /// 3314) for the per-post judge. A Timeout runs at most 28 days, so the
-    /// filter reaches back only that far.
+    /// The Guestbook's address set and the filter reading it, whole: Joins,
+    /// Leaves and Kicks from any time say who may post where (CORD-03 §1).
     fn guestbook_filter(&self) -> (Vec<StreamKey>, Filter) {
         let streams = self.community().guestbook_streams();
-        let since = Timestamp::from_secs((now_ms() / 1000).saturating_sub(TIMEOUT_LOOKBACK_SECS));
-        let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(streams.iter().map(|s| s.pk).collect::<Vec<_>>()).since(since);
+        let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(streams.iter().map(|s| s.pk).collect::<Vec<_>>());
         (streams, filter)
     }
 
-    /// Hold a Guestbook wrap if it is a Timeout.
-    fn take_timeout(&self, wrap: &Event, streams: &[StreamKey]) {
-        let Some(stream) = streams.iter().find(|s| s.pk == wrap.pubkey) else { return };
-        let Ok(opened) = open_plane_wrap(wrap, stream, Plane::Guestbook) else { return };
-        if opened.rumor.kind != kinds::TIMEOUT {
-            return;
-        }
-        // Any member can publish Timeouts: only a moderator's are kept once
-        // there is a fold to say who that is; `timeouts` prunes the rest.
+    /// Hold a Guestbook wrap: a Timeout in its book, anything else as an
+    /// entry. Returns the entry when it is one not held before.
+    fn take_guestbook(&self, wrap: &Event, streams: &[StreamKey]) -> Option<Opened> {
+        let stream = streams.iter().find(|s| s.pk == wrap.pubkey)?;
+        let opened = open_plane_wrap(wrap, stream, Plane::Guestbook).ok()?;
         let f = self.folded();
-        self.timeouts.write().unwrap_or_else(|e| e.into_inner()).hold(opened, |a| f.as_ref().is_none_or(|f| f.moderates_members(a)));
+        let mut book = self.guestbook.write().unwrap_or_else(|e| e.into_inner());
+        if opened.rumor.kind == kinds::TIMEOUT {
+            // Any member can publish Timeouts: only a moderator's are kept once
+            // there is a fold to say who that is; `timeouts` prunes the rest.
+            book.timeouts.hold(opened, |a| f.as_ref().is_none_or(|f| f.moderates_members(a)));
+            return None;
+        }
+        if book.entries.contains_key(&wrap.id) {
+            return None;
+        }
+        book.entries.insert(wrap.id, opened.clone());
+        book.generation += 1;
+        Some(opened)
     }
 
     /// Live-fold the Control Plane, so bans and channel changes apply to (nearly)
@@ -1029,7 +1167,13 @@ impl ConcordClient {
                 }
                 let Some(me) = me.upgrade() else { return };
                 if guestbook.iter().any(|s| s.pk == wrap.pubkey) {
-                    me.take_timeout(&wrap, &guestbook);
+                    let entry = me.take_guestbook(&wrap, &guestbook);
+                    let on_kick = me.on_kick.read().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let (Some(entry), Some(on_kick)) = (entry, on_kick)
+                        && entry.rumor.kind == kinds::KICK
+                    {
+                        on_kick(&entry);
+                    }
                     continue;
                 }
                 if let Some(edition) = me.open_editions(std::slice::from_ref(&wrap)).pop() {

@@ -167,7 +167,7 @@ pub struct BridgeRouter {
     options: RouterOptions,
     /// discord user id -> last published "name|avatar" (skip republishing).
     published_profiles: Mutex<HashMap<String, String>>,
-    /// discord user ids whose puppet published a Guestbook join this run.
+    /// `<discord user id>:<root epoch>` whose puppet's Join was seen to this run.
     joined_puppets: Mutex<HashSet<String>>,
     /// The bridged Role last given, or found held, for the awaiting notice.
     admitted_role: Mutex<Option<String>>,
@@ -244,16 +244,20 @@ impl BridgeRouter {
         Ok(())
     }
 
-    /// Guestbook join (kind 3306) the first time a puppet speaks, so bridged
-    /// users show in the Armada member list. Backdated to the message for
-    /// history imports. Failure tolerated: retried on the puppet's next message.
+    /// Guestbook join (kind 3306) when a puppet speaks and the Guestbook holds
+    /// no standing state of theirs, so bridged users show in the Armada member
+    /// list: never over a Join, never over a moderator's Kick, and restored
+    /// for one a Refounding's snapshot left out (`ensure_joined`). Backdated to
+    /// the message for history imports. Looked at once per root epoch a run;
+    /// a failure is retried on the puppet's next message.
     async fn publish_puppet_join(&self, discord_user_id: &str, keys: &Keys, ms: Option<u64>) {
-        if self.joined_puppets.lock().unwrap_or_else(|e| e.into_inner()).contains(discord_user_id) {
+        let key = format!("{discord_user_id}:{}", self.client.community().root_epoch);
+        if self.joined_puppets.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
             return;
         }
-        match self.client.publish_join(ms.unwrap_or_else(now_ms), Some(keys)).await {
+        match self.client.ensure_joined(ms.unwrap_or_else(now_ms), Some(keys)).await {
             Ok(_) => {
-                self.joined_puppets.lock().unwrap_or_else(|e| e.into_inner()).insert(discord_user_id.to_owned());
+                self.joined_puppets.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
             }
             Err(error) => tracing::warn!(user = discord_user_id, error = %format!("{error:#}"), "guestbook join failed"),
         }

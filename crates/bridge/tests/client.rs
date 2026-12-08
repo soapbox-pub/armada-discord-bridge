@@ -595,6 +595,40 @@ async fn a_timed_out_member_is_not_posted_for() {
 }
 
 #[tokio::test]
+async fn a_kicked_member_is_neither_joined_again_nor_posted_for() {
+    use concord::guestbook::MemberState;
+    let w = world();
+    let chan = [4u8; 32];
+    w.channel(chan, "general", false);
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let gb: StreamKey = w.community.current_guestbook_stream();
+    let now = now_ms();
+    let join = concord::guestbook::join(&alice.public_key().to_hex(), now - 120_000, None);
+    w.relay.inject(seal_and_wrap(&join, Plane::Guestbook, &gb, &alice, Default::default()).unwrap());
+    let tags = vec![vec!["p".to_string(), alice.public_key().to_hex()]];
+    let kick = concord::rumor::Rumor::new(kinds::KICK, String::new(), tags, &w.owner.public_key().to_hex(), Some(now - 60_000), None);
+    w.relay.inject(seal_and_wrap(&kick, Plane::Guestbook, &gb, &w.owner, Default::default()).unwrap());
+
+    let client = w.client(Keys::generate());
+    client.sync_control().await.unwrap();
+    let alice_pk = alice.public_key().to_hex();
+    assert_eq!(client.member_state(&alice_pk), Some(MemberState::Kick));
+    assert!(!client.ensure_joined(now, Some(&alice)).await.unwrap(), "a Kick stands until they're let back in");
+    let channel = client.channel(&hex::encode(chan)).unwrap();
+    assert!(client.send_chat(&channel, SendChat::message(&alice, "back again")).await.is_err());
+
+    // A member with no standing state joins, once.
+    assert!(client.ensure_joined(now, Some(&bob)).await.unwrap());
+    assert!(!client.ensure_joined(now, Some(&bob)).await.unwrap());
+    assert_eq!(client.member_state(&bob.public_key().to_hex()), Some(MemberState::Join));
+
+    // Let back in, Alice joins again and is posted for.
+    client.rejoin(now_ms(), Some(&alice)).await.unwrap();
+    assert_eq!(client.member_state(&alice_pk), Some(MemberState::Join));
+    assert!(client.send_chat(&channel, SendChat::message(&alice, "back again")).await.is_ok());
+}
+
+#[tokio::test]
 async fn reads_deliveries_and_rotations_on_a_relay_that_gates_giftwraps() {
     let w = world();
     w.relay.gate_giftwraps();

@@ -167,7 +167,7 @@ async fn main() -> anyhow::Result<()> {
     })?;
     tracing::info!(channel = %channel.name, "target channel");
 
-    if let Err(error) = client.publish_join(now_ms(), None).await {
+    if let Err(error) = client.ensure_joined(now_ms(), None).await {
         tracing::warn!(error = %format!("{error:#}"), "guestbook join failed");
     }
     let profile = json!({
