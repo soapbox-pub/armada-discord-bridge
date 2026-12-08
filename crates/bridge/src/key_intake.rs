@@ -94,7 +94,9 @@ pub async fn intake_direct_invite_keys(
         let Some(invite) = concord::direct_invite::unwrap(wrap, identity) else { continue };
         // A bundle for another community is not ours to merge: channel ids are
         // random values that say nothing about which community minted them.
-        if !invite.bundle.community_id.eq_ignore_ascii_case(&community.community_id) {
+        // Nor is an expired one, whatever it carries (CORD-05 §6), as Armada
+        // drops it before it parks as a catch-up.
+        if !invite.bundle.community_id.eq_ignore_ascii_case(&community.community_id) || invite.is_expired(crate::client::now_ms()) {
             continue;
         }
         // WHO sealed this, and whether the fold stands behind each key, before

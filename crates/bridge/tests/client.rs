@@ -341,6 +341,18 @@ fn legacy_fold(w: &World, entitled: &[&Keys], managers: &[&Keys]) -> concord::co
 }
 
 #[tokio::test]
+async fn takes_no_key_from_an_expired_direct_invite() {
+    let w = world();
+    w.channel(PRIVATE, "mods", true);
+    let bridge = Keys::generate();
+    let b = bundle(&w.community, json!([{ "id": hex::encode(PRIVATE), "key": hex::encode([6u8; 32]), "epoch": 0, "name": "mods" }]));
+    w.relay.inject(concord::direct_invite::send(&b, &w.owner, &bridge.public_key(), Some(now_ms() - 1_000)).unwrap());
+    let folded = legacy_fold(&w, &[&bridge], &[]);
+    let intake = intake_direct_invite_keys(&[&w.relay as &dyn RelayLike], &bridge, &w.community, &folded).await;
+    assert!(intake.learned.is_empty());
+}
+
+#[tokio::test]
 async fn merges_a_key_vended_by_an_entitled_sender() {
     let w = world();
     w.channel(PRIVATE, "mods", true);
