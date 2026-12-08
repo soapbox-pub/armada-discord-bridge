@@ -51,7 +51,14 @@ never bridged without its community's consent.
   a Role with Manage roles ranked above it, and it only hands out plain Roles.
   Where approval to post is on, a member's writer key still comes from a
   moderator's Armada app, as for everyone.
-- **Refoundings** followed with the bridge's own key, at start and live.
+- **Refoundings** followed with the bridge's own key, at start and live,
+  converging down on a lower sibling root when two race (CORD-06 §3).
+- **The Guestbook**, read whole and followed live: restricted channels judge
+  posts by departures and Kicks from any time, a held post is mirrored once it
+  stands, an Armada member is named by their community Nickname, and a puppet
+  or the bridge joins only when no state of theirs stands. A moderator's Kick
+  of a puppet stops its posts; one of the bridge pauses it until its operator
+  resumes it, which joins it again.
 - **Private channel keys** from Direct Invites, access-plane deliveries and
   channel rotations, read at every start and followed while running; a
   converted channel's public-era history stays readable.
@@ -68,8 +75,10 @@ never bridged without its community's consent.
   own key in their browser, then backfill history.
 
 Not yet: severance detection is partial (a Refounding that leaves the bridge
-out pauses it; a ban without one, or a dissolution, doesn't yet); Discord-side commands are parsed from message text rather than
-registered as slash commands. The owner of an imported community gets its
+out, or a Kick, pauses it; a ban without one, or a dissolution, doesn't yet);
+a post mirrored to Discord isn't taken back when a ledger stop or a departure
+means it no longer stands on Armada; Discord-side commands are parsed from
+message text rather than registered as slash commands. The owner of an imported community gets its
 staff write key by signing a Grant to themselves in the browser, since on Roles
 v2 nobody else may sign one naming them; CORD-04 §3 assumes an owner already
 holds the key, so the `control_wrap` that Grant carries is adopted by Armada and
