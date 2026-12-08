@@ -210,7 +210,8 @@ pub async fn intake_access_keys(relays: &dyn RelayLike, identity: &Keys, communi
 /// What following the community's base rotations decided.
 pub struct BaseIntake {
     pub community: Membership,
-    /// The root epoch the walk ended on, if it moved.
+    /// The root epoch the walk ended on, if the root moved: to a later epoch,
+    /// or down to a lower sibling of the one held.
     pub adopted: Option<u64>,
     /// A rotation from someone who outranks us carried nothing for us: we were
     /// removed, at this epoch (CORD-06 §2).
@@ -253,6 +254,17 @@ where
 {
     let mut next = community.clone();
     let (mut adopted, mut excluded) = (None, None);
+    // Two Refoundings racing to one epoch converge on the lower new root
+    // (CORD-06 §3): the held epoch heals down to a sibling found later, and
+    // never up, so a fetch missing the lower one can't re-fork it.
+    if let Some(address) = next.current_base_rekey_address() {
+        let address: StreamKey = (&address).into();
+        let wraps = fetch(address.clone()).await;
+        let parsed = wraps.iter().filter_map(|w| parse_rekey(&open_plane_wrap(w, &address, Plane::Rekey).ok()?).ok()).collect();
+        if next.heal_base_sibling(&group_rotations(parsed), folded, identity) {
+            adopted = Some(next.root_epoch);
+        }
+    }
     for _ in 0..MAX_BASE_STEPS {
         let address: StreamKey = (&next.next_base_rekey_address()).into();
         let wraps = fetch(address.clone()).await;

@@ -892,10 +892,12 @@ impl ConcordClient {
     /// Move this client's base (roots, Control Plane address) up to `other`'s,
     /// keeping its own channel keys. For the community's shared fold reader,
     /// which holds no identity that could open a rotation's blob: it takes the
-    /// root a bridge verified. False when `other` is no newer.
+    /// root a bridge verified. False when `other` is no newer: neither a later
+    /// epoch nor a lower sibling root of the one held (CORD-06 §3).
     pub fn take_base_from(&self, other: &Membership) -> bool {
         let mine = self.community();
-        if other.community_id != mine.community_id || other.root_epoch <= mine.root_epoch {
+        let healed = other.root_epoch == mine.root_epoch && other.root.to_lowercase() < mine.root.to_lowercase();
+        if other.community_id != mine.community_id || !(other.root_epoch > mine.root_epoch || healed) {
             return false;
         }
         let mut next = (*mine).clone();
@@ -976,10 +978,14 @@ impl ConcordClient {
     /// started, so the caller replaces it once a new root is taken.
     pub fn subscribe_control(self: &Arc<Self>, on_fold: Option<FoldHandler>, on_base: Option<Arc<dyn Fn() + Send + Sync>>) -> TaskGuard {
         let (guestbook, guestbook_filter) = self.guestbook_filter();
-        let base: StreamKey = (&self.community().next_base_rekey_address()).into();
-        self.relays.register_auth_keys(crate::key_intake::auth_keys([&base]));
+        // The next Refounding's address, and the held epoch's own, where a
+        // lower sibling of it would land (CORD-06 §3).
+        let community = self.community();
+        let bases: Vec<StreamKey> =
+            std::iter::once(community.next_base_rekey_address()).chain(community.current_base_rekey_address()).map(|g| (&g).into()).collect();
+        self.relays.register_auth_keys(crate::key_intake::auth_keys(&bases));
         let since = Timestamp::from_secs((now_ms() / 1000).saturating_sub(60));
-        let base_filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).author(base.pk).since(since);
+        let base_filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(bases.iter().map(|b| b.pk).collect::<Vec<_>>()).since(since);
         let mut sub = self.relays.subscribe(vec![self.control_filter(), guestbook_filter, base_filter]);
         let me = Arc::downgrade(self);
         TaskGuard(tokio::spawn(async move {
@@ -1015,7 +1021,7 @@ impl ConcordClient {
                 if editions.contains_key(&wrap.id) {
                     continue;
                 }
-                if wrap.pubkey == base.pk {
+                if bases.iter().any(|b| b.pk == wrap.pubkey) {
                     if let Some(f) = &on_base {
                         f();
                     }

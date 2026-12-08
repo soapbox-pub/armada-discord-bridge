@@ -213,6 +213,11 @@ struct Refounding {
 
 /// The owner refounds `from` to its next epoch, with blobs for `recipients`.
 fn refound(w: &World, from: &Membership, recipients: &[&Keys]) -> Refounding {
+    refound_by(w, &w.owner, from, recipients, None)
+}
+
+/// `rotator` refounds `from`, citing the Grant it acts under unless the owner.
+fn refound_by(w: &World, rotator: &Keys, from: &Membership, recipients: &[&Keys], vac: Option<concord::edition::Citation>) -> Refounding {
     use base64::Engine;
     use concord::derive::{base_rekey_group_key, control_signer_group_key, conversation_key, epoch_key_commitment};
     let (cid, next) = (from.id(), from.root_epoch + 1);
@@ -223,12 +228,12 @@ fn refound(w: &World, from: &Membership, recipients: &[&Keys]) -> Refounding {
     plain.extend_from_slice(&new_root);
     plain.extend_from_slice(&control_pk.to_bytes());
     let plain = base64::engine::general_purpose::STANDARD.encode(plain);
-    let owner = w.owner.public_key().to_hex();
+    let owner = rotator.public_key().to_hex();
     let scope = concord::rekey::ROOT_SCOPE_HEX;
     let blobs: Vec<serde_json::Value> = recipients
         .iter()
         .map(|r| {
-            let conv = conversation_key(w.owner.secret_key(), &r.public_key());
+            let conv = conversation_key(rotator.secret_key(), &r.public_key());
             let locator = concord::rekey::my_locator(&owner, &r.public_key().to_hex(), scope, next).unwrap();
             json!({ "locator": locator, "wrapped": concord::nip44::encrypt_str(&conv, &plain).unwrap() })
         })
@@ -240,10 +245,11 @@ fn refound(w: &World, from: &Membership, recipients: &[&Keys]) -> Refounding {
         vec!["prevcommit".into(), hex::encode(epoch_key_commitment(from.root_epoch, &from.root_key()))],
         vec!["chunk".into(), "1".into(), "1".into()],
     ];
+    let tags = tags.into_iter().chain(vac.map(|c| c.to_tag())).collect();
     let ms = bridge::client::now_ms();
     let rumor = concord::rumor::Rumor::new(concord::kinds::REKEY, serde_json::Value::Array(blobs).to_string(), tags, &owner, Some(ms), None);
     let address: concord::stream::StreamKey = (&base_rekey_group_key(&from.root_key(), &cid, next)).into();
-    w.relay.inject(concord::stream::seal_and_wrap(&rumor, concord::kinds::Plane::Rekey, &address, &w.owner, Default::default()).unwrap());
+    w.relay.inject(concord::stream::seal_and_wrap(&rumor, concord::kinds::Plane::Rekey, &address, rotator, Default::default()).unwrap());
 
     // The owner's own view afterwards: the new root, and the staff key to it.
     let mut after = from.clone();
@@ -323,6 +329,38 @@ async fn a_start_walks_every_refounding_since_the_invite_and_hands_the_fold_the_
     let stranger = Keys::generate();
     let other = bridge::key_intake::intake_base_rotations(rt.relays().as_ref(), &stranger, &w.community, &folded).await;
     assert_eq!(other.adopted, None);
+}
+
+#[tokio::test]
+async fn a_start_heals_down_to_a_lower_sibling_of_the_epoch_held_and_the_fold_takes_it() {
+    use concord::roles::{MemberGrant, Role, RoleScope, perm};
+    let w = world();
+    let general = concord::random32();
+    w.channel(general, "general", false);
+    let rt = w.open(Arc::default()).await;
+    let bridge = Keys::generate();
+    // A moderator holds Ban by a Grant the fold stands behind, as its rotation cites.
+    let moderator = Keys::generate();
+    let mod_hex = moderator.public_key().to_hex();
+    let mut folded = (*rt.folded().unwrap()).clone();
+    let role_id = hex::encode(concord::random32());
+    folded.roster.roles.push(Role::new(&role_id, "Mods", 1, perm::BAN, RoleScope::Server));
+    folded.roster.grants.push(MemberGrant { member: mod_hex.clone(), role_ids: vec![role_id], control_wrap: None });
+    let eid = concord::derive::grant_locator(&w.community.id(), &concord::hex32(&mod_hex).unwrap());
+    folded.heads.insert(hex::encode(eid), concord::edition::Head { version: 1, hash: [7; 32] });
+    let vac = concord::edition::Citation { entity_id: eid, version: 1, edition_hash: [7; 32] };
+
+    // The owner and the moderator refound at once; the bridge took the higher root first.
+    let x = refound(&w, &w.community, &[&bridge]).after;
+    let y = refound_by(&w, &moderator, &w.community, &[&bridge, &w.owner], Some(vac)).after;
+    let (lower, higher) = if x.root < y.root { (x, y) } else { (y, x) };
+    assert!(rt.adopt_base(&higher).await.unwrap());
+
+    let intake = bridge::key_intake::intake_base_rotations(rt.relays().as_ref(), &bridge, &higher, &folded).await;
+    assert_eq!((intake.adopted, intake.excluded), (Some(1), None));
+    assert_eq!(intake.community.root, lower.root, "converged on the lower sibling (CORD-06 §3)");
+    assert!(rt.adopt_base(&intake.community).await.unwrap(), "the shared fold takes the lower root at the same epoch");
+    assert!(!rt.adopt_base(&higher).await.unwrap(), "and never goes back up");
 }
 
 #[tokio::test]
