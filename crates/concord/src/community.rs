@@ -94,6 +94,35 @@ pub struct Membership {
     /// A complete rotation excluded us at this epoch: read-only from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded_at: Option<u64>,
+    /// Past epochs of Private Channels handed over read-only (CORD-03 §5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_views: Vec<HeldView>,
+}
+
+/// A past epoch of a Private Channel a member reads but can't write (CORD-03
+/// §5): where its messages are and the key that opens them, never the secret.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeldView {
+    pub channel: String,
+    pub epoch: u64,
+    /// The epoch's Chat Plane address, x-only hex.
+    pub address: String,
+    pub conv_key: String,
+}
+
+/// A [`HeldView`] as a Channel reads it: it opens the epoch's wraps and signs
+/// none, so a relay that serves the plane only to its own key won't serve it.
+#[derive(Clone, Debug)]
+pub struct ViewStream {
+    pub epoch: u64,
+    pub pk: nostr::prelude::PublicKey,
+    pub conv_key: Bytes32,
+}
+
+impl ViewStream {
+    pub fn stream(&self) -> StreamKey {
+        StreamKey { pk: self.pk, conv_key: self.conv_key, sk: None, restricted: true }
+    }
 }
 
 /// One readable stream of a Channel.
@@ -130,6 +159,8 @@ pub struct ChannelView {
     pub view: Option<String>,
     /// Newest first; `streams[0]` is where writes go, unless a Writers ledger restricts it.
     pub streams: Vec<ChannelStream>,
+    /// A Private Channel's past epochs held read-only, none a stream covers.
+    pub views: Vec<ViewStream>,
     /// Every writer address the Channel's ledger names, live and retired.
     pub writers: Vec<WriterStream>,
     /// When a converted Channel went private, unix ms, from its opened seal
@@ -219,6 +250,7 @@ impl Membership {
             name,
             joined_at_ms: now_ms,
             excluded_at: None,
+            history_views: vec![],
         }
     }
 
@@ -265,6 +297,7 @@ impl Membership {
             name: bundle.name.clone(),
             joined_at_ms: now_ms,
             excluded_at: None,
+            history_views: vec![],
         }
     }
 
@@ -387,6 +420,10 @@ impl Membership {
                 }
                 streams
             };
+            let views = match held {
+                Some(h) if def.private => self.views_of(h),
+                _ => vec![],
+            };
             let field = |k: &str| opened.as_ref().and_then(|o| o.metadata.get(k)).and_then(serde_json::Value::as_str).map(str::to_owned);
             let name = match (&opened, held) {
                 (Some(_), _) => field("name").unwrap_or_default(),
@@ -416,6 +453,7 @@ impl Membership {
                 rank,
                 view,
                 streams,
+                views,
                 writers: folded
                     .and_then(|f| f.writers.get(&def.channel_id_hex))
                     .map(|l| {
@@ -444,6 +482,7 @@ impl Membership {
                 rank: None,
                 view: None,
                 streams: private_streams(held, &id),
+                views: self.views_of(held),
                 writers: Vec::new(),
                 public_until: None,
             });
@@ -548,6 +587,43 @@ impl Membership {
         }
     }
 
+    /// The past epochs of `held` this member reads only by view, newest first.
+    fn views_of(&self, held: &PrivateChannelKey) -> Vec<ViewStream> {
+        let keyed = |e: u64| e == held.epoch || held.priors.iter().any(|p| p.epoch == e);
+        let mut views: Vec<ViewStream> = self
+            .history_views
+            .iter()
+            .filter(|v| v.channel == held.id && !keyed(v.epoch))
+            .filter_map(|v| Some(ViewStream { epoch: v.epoch, pk: nostr::prelude::PublicKey::from_hex(&v.address).ok()?, conv_key: hex32(&v.conv_key)? }))
+            .collect();
+        views.sort_by_key(|v| std::cmp::Reverse(v.epoch));
+        views
+    }
+
+    /// Take the read-only history `deliveries` hand `me` for a Private Channel
+    /// held here (CORD-03 §5, Armada `adoptHistoryDeliveries`): only from a
+    /// deliverer [`crate::delivery::history_trusted`] takes, and only an epoch
+    /// below the one held that no key or view here covers. A blob that won't
+    /// open is never a verdict. Returns how many epochs it took.
+    pub fn adopt_history(&mut self, channel_id_hex: &str, deliveries: &[crate::delivery::ParsedDelivery], folded: &FoldedControl, me: &nostr::prelude::Keys) -> usize {
+        let id = channel_id_hex.to_lowercase();
+        let (Some(held), Some(cid)) = (self.private_channels.iter().find(|c| c.id == id), hex32(&id)) else { return 0 };
+        let mut have: std::collections::HashSet<u64> = held.priors.iter().map(|p| p.epoch).chain([held.epoch]).collect();
+        have.extend(self.history_views.iter().filter(|v| v.channel == id).map(|v| v.epoch));
+        let current = held.epoch;
+        let mut taken = 0;
+        for d in deliveries {
+            if d.new_epoch >= current || have.contains(&d.new_epoch) || !crate::delivery::history_trusted(folded, &id, &d.deliverer) {
+                continue;
+            }
+            let Some((address, conv_key)) = crate::delivery::open_history_view(d, me, &cid) else { continue };
+            self.history_views.push(HeldView { channel: id.clone(), epoch: d.new_epoch, address: address.to_hex(), conv_key: to_hex(&conv_key) });
+            have.insert(d.new_epoch);
+            taken += 1;
+        }
+        taken
+    }
+
     /// A Channel's access plane at the current root epoch (CORD-03 §5).
     pub fn access_plane(&self, channel_id: &Bytes32) -> GroupKey {
         crate::derive::channel_access_group_key(&self.root_key(), channel_id, self.root_epoch)
@@ -598,7 +674,8 @@ impl Membership {
         let next = self.root_epoch + 1;
         let cid = self.id();
         let mut adopted: Option<(rekey::BaseBlob, String, u64)> = None;
-        let mut excluded = false;
+        // When the earliest rotation that left us out was published.
+        let mut excluded: Option<u64> = None;
         for set in rotations {
             if !self.honors_base_rotation(set, folded, self.root_epoch, &self.root_key()) || !set.has_blobs() {
                 continue;
@@ -607,7 +684,9 @@ impl Membership {
             let could_exclude = post_join && folded.roster.outranks_member(&set.rotator, &folded.owner, &me_hex);
             let blob = rekey::my_locator(&set.rotator, &me_hex, &set.scope_hex, set.new_epoch).and_then(|loc| set.find_blob(&loc));
             let Some(blob) = blob else {
-                excluded |= could_exclude;
+                if could_exclude {
+                    excluded = Some(excluded.map_or(set.published_ms(), |at| at.min(set.published_ms())));
+                }
                 continue;
             };
             let Ok(rotator) = nostr::prelude::PublicKey::from_hex(&set.rotator) else { continue };
@@ -635,11 +714,54 @@ impl Membership {
             self.excluded_at = None;
             return RekeyOutcome::AdoptedRoot(next);
         }
-        if excluded {
+        if let Some(at) = excluded {
+            // The root held retires when the Community left it, as an adopter's
+            // does: what arrives there later is from those it removed, or
+            // those who haven't moved, which no adopted reader takes.
+            for r in &mut self.held_roots {
+                if r.epoch == self.root_epoch && r.retired_at.is_none() {
+                    r.retired_at = Some(at / 1000);
+                }
+            }
             self.excluded_at = Some(next);
             return RekeyOutcome::Excluded(next);
         }
         RekeyOutcome::Nothing
+    }
+
+    /// Take a vetted invite back in after a rotation left us out (Armada
+    /// `refreshCurrent`): only while excluded, and only at the epoch that left
+    /// us out or later, since otherwise a bundle never moves a held base
+    /// (CORD-05 §1). The roots held stay readable as history; the bundle's
+    /// becomes current, its minter unknown as a joiner's is, and its Channel
+    /// keys join the held ones. Returns whether anything moved.
+    pub fn rejoin(&mut self, fresh: &Membership) -> bool {
+        let Some(excluded) = self.excluded_at else { return false };
+        if fresh.community_id != self.community_id || fresh.owner != self.owner || fresh.root_epoch < excluded || fresh.root_epoch <= self.root_epoch {
+            return false;
+        }
+        for r in &mut self.held_roots {
+            if r.epoch == self.root_epoch && r.retired_at.is_none() {
+                r.retired_at = Some(fresh.joined_at_ms / 1000);
+            }
+        }
+        self.held_roots.retain(|r| r.epoch != fresh.root_epoch);
+        self.held_roots.insert(
+            0,
+            HeldRoot { epoch: fresh.root_epoch, key: fresh.root.clone(), control_pk: fresh.control_pk.clone(), retired_at: None, refounder: None },
+        );
+        self.root = fresh.root.clone();
+        self.root_epoch = fresh.root_epoch;
+        self.control_pk = fresh.control_pk.clone();
+        self.control_root = None;
+        self.excluded_at = None;
+        self.joined_at_ms = fresh.joined_at_ms;
+        for ch in &fresh.private_channels {
+            if let Some(key) = hex32(&ch.key) {
+                self.adopt_channel_key(&ch.id, ch.epoch, &key);
+            }
+        }
+        true
     }
 
     /// The address the held epoch's own Refoundings arrived at, derived from
@@ -984,6 +1106,33 @@ mod rotation_tests {
         // Left out of a rotation that carries blobs: that is a removal.
         let without = rotation(&m, &owner, &[(&other, blob(&m, 1, &random32(), 136))], None);
         assert_eq!(m.apply_base_rotations(&without, &f, &me), RekeyOutcome::Excluded(1));
+    }
+
+    #[test]
+    fn left_out_the_root_retires_and_a_later_rotation_or_invite_takes_us_back() {
+        let (mut m, owner, me, f) = world();
+        let start = m.clone();
+        let other = Keys::generate();
+        let without = rotation(&m, &owner, &[(&other, blob(&m, 1, &random32(), 136))], None);
+        assert_eq!(m.apply_base_rotations(&without, &f, &me), RekeyOutcome::Excluded(1));
+        assert_eq!(m.excluded_at, Some(1));
+        assert_eq!(m.held_roots[0].retired_at, Some(without[0].published_ms() / 1000), "nothing posted at the root left behind since is read");
+        // A rotation at the same epoch that carries our blob takes us back in.
+        let root = random32();
+        let with = rotation(&m, &owner, &[(&me, blob(&m, 1, &root, 136))], None);
+        assert_eq!(m.apply_base_rotations(&with, &f, &me), RekeyOutcome::AdoptedRoot(1));
+        assert_eq!((m.excluded_at, m.root.clone()), (None, to_hex(&root)));
+
+        // So does a vetted invite, only while left out and only from that epoch on.
+        let mut m = start.clone();
+        let fresh = Membership { root: to_hex(&random32()), root_epoch: 2, joined_at_ms: 20_000_000, ..start.clone() };
+        assert!(!m.rejoin(&fresh), "a bundle never moves a base held");
+        m.apply_base_rotations(&without, &f, &me);
+        assert!(!m.rejoin(&Membership { root_epoch: 0, ..fresh.clone() }));
+        assert!(m.rejoin(&fresh));
+        assert_eq!((m.root_epoch, m.root.clone(), m.excluded_at, m.joined_at_ms), (2, fresh.root.clone(), None, 20_000_000));
+        assert_eq!(m.held_roots.iter().map(|r| r.epoch).collect::<Vec<_>>(), vec![2, 0], "the root left behind stays readable as history");
+        assert!(!m.rejoin(&fresh), "taken back once");
     }
 
     #[test]
