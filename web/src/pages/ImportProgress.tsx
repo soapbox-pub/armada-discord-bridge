@@ -369,8 +369,7 @@ function OwnerSignaturesCard({ importId, staffKey, anchor, onDone }: { importId:
           {staffKey && <p className="text-xs text-muted-foreground">Until you sign for the community's staff key, Armada won't let you change its settings.</p>}
           {anchor && (
             <p className="text-xs text-muted-foreground">
-              Until you sign the community's details, apps that verify invites, Vector among them, won't let anyone join it. Nothing about
-              it changes.
+              Until you sign the community's details, apps that verify invites won't let anyone join it. Nothing about it changes.
             </p>
           )}
           <p className="text-xs text-muted-foreground">Log in with the key that owns it; it signs here in your browser and never reaches the portal.</p>

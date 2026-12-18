@@ -120,7 +120,7 @@ function SignaturesOwed() {
           icon={ShieldCheck}
           tone="warning"
           label={<>Sign {o.communityName}'s details</>}
-          description="Apps that verify invites, Vector among them, won't let anyone join until you do."
+          description="Apps that verify invites won't let anyone join until you do."
         />
       ))}
       {staffKeys.map((o) => (
