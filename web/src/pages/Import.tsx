@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { toast } from "@/components/ui/toaster";
+import { publishOwnPacks } from "@/lib/ownPacks";
 import { deliverStaffKey } from "@/lib/staffKey";
 import { cn, errText, plural } from "@/lib/utils";
 import { NostrLogin } from "@/NostrLogin";
@@ -272,8 +273,13 @@ function ReviewStep() {
       }
       const emojiPacks = await savePrivately(prep.ownerPk, prep.emojiPacks ?? []);
       setSigningStep("Starting the import…");
-      await api(`/api/imports/${draft.importId}/confirm`, { method: "POST", body: JSON.stringify({ signedEvents: signed, emojiPacks }) });
+      await api(`/api/imports/${draft.importId}/confirm`, { method: "POST", body: JSON.stringify({ signedEvents: signed }) });
       const id = draft.importId!;
+      // The packs are the owner's to publish, from here to their own relays: sent with
+      // the import, they went out on the community's, which tied the owner to it.
+      void publishOwnPacks(emojiPacks).then((taken) => {
+        if (taken < emojiPacks.length) toast({ title: "Custom emoji not saved", description: "No relay took them. The rest of the import goes ahead." });
+      });
       // While the owner is still here with their key: without it, Armada lets
       // them change nothing. A failure (an extension without NIP-44, say)
       // doesn't hold up the import; the progress page offers it again.
