@@ -791,8 +791,9 @@ impl Importer {
     }
 
     /// This Discord user's imports whose owner still owes the anchor, as
-    /// `(import_id, community name)`, so the dashboard can say so.
-    pub async fn anchors_owed(&self, owner_discord_id: &str) -> anyhow::Result<Vec<(String, String)>> {
+    /// `(import_id, community name, community id)`: the dashboard says so, and
+    /// Armada finds the import behind the community its owner has open.
+    pub async fn anchors_owed(&self, owner_discord_id: &str) -> anyhow::Result<Vec<(String, String, String)>> {
         let rows = self
             .pool
             .get()
@@ -806,7 +807,7 @@ impl Importer {
             )
             .await?;
         let rows = rows.iter().filter_map(|r| ImportRow::from_row(r).ok());
-        Ok(rows.filter(ImportRow::anchor_owed).map(|r| (r.import_id, r.plan.community_name)).collect())
+        Ok(rows.filter(ImportRow::anchor_owed).map(|r| (r.import_id, r.plan.community_name, r.community_id.unwrap_or_default())).collect())
     }
 
     /// Step 1 of anchoring: the owner's metadata edition as a seal template to
@@ -2558,7 +2559,8 @@ mod tests {
         }
         let (row, invite) = importer.get(&import_id, &owner_discord).await.unwrap().unwrap();
         assert!(row.anchor_owed());
-        assert_eq!(importer.anchors_owed(&owner_discord).await.unwrap(), [(import_id.clone(), "Lynch Park".to_owned())], "the dashboard is told");
+        let cid = row.community_id.clone().unwrap();
+        assert_eq!(importer.anchors_owed(&owner_discord).await.unwrap(), [(import_id.clone(), "Lynch Park".to_owned(), cid)], "the dashboard and Armada are told");
 
         // A joiner's client refuses the import's own invite (CORD-05 §1).
         let joined = bridge::client::resolve_invite(&invite.unwrap(), &relay).await.unwrap();

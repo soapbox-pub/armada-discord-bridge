@@ -524,7 +524,7 @@ async fn import_get(State(st): State<AppState>, headers: HeaderMap, Path(id): Pa
 async fn import_anchors_owed(State(st): State<AppState>, headers: HeaderMap) -> Res {
     let session = session_or_401!(st, headers);
     let owed = st.importer.anchors_owed(&session.user.id).await?;
-    let owed: Vec<Value> = owed.into_iter().map(|(id, name)| json!({ "importId": id, "communityName": name })).collect();
+    let owed: Vec<Value> = owed.into_iter().map(|(id, name, cid)| json!({ "importId": id, "communityName": name, "communityId": cid })).collect();
     Ok(Json(json!({ "imports": owed })).into_response())
 }
 
