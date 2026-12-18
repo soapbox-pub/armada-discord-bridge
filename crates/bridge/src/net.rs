@@ -194,13 +194,15 @@ impl Reach {
     }
 }
 
-/// Resolve `hostname`, vet every address it names, and return the one to
-/// connect to — or `None` if any of them is private.
+/// Resolve `hostname`, vet every address it names, and return them to connect
+/// to — or `None` if any of them is private.
 ///
-/// Returning the address rather than a flag is what closes DNS rebinding:
-/// [`safe_fetch`] connects to this exact IP instead of handing the name back to
+/// Returning the addresses rather than a flag is what closes DNS rebinding:
+/// [`safe_fetch`] connects only to these instead of handing the name back to
 /// the HTTP client for a second, independent resolution that the attacker's
-/// nameserver is free to answer differently.
+/// nameserver is free to answer differently. All of them, so a host whose first
+/// address is unreachable from here (IPv6 on a host without it, one dead A
+/// record) is reached on the next, as an unpinned client would.
 ///
 /// A name that FAILS to resolve is refused. The previous default was to allow
 /// it, reasoning that a name the resolver cannot answer reaches nothing anyway
@@ -213,27 +215,31 @@ impl Reach {
 /// Dotless names are refused outright: "localhost", "postgres", "redis" and
 /// friends resolve per-host, are exactly the container-network shape this
 /// guards, and never legitimately name a media origin or a public relay.
-pub async fn resolve_public_host(hostname: &str) -> Option<IpAddr> {
+pub async fn resolve_public_host(hostname: &str) -> Option<Vec<IpAddr>> {
     resolve_host(hostname, Reach::Public).await
 }
 
-async fn resolve_host(hostname: &str, reach: Reach) -> Option<IpAddr> {
+async fn resolve_host(hostname: &str, reach: Reach) -> Option<Vec<IpAddr>> {
     let bare = hostname.strip_prefix('[').unwrap_or(hostname);
     let bare = bare.strip_suffix(']').unwrap_or(bare);
     if let Ok(ip) = bare.parse::<IpAddr>() {
-        return reach.admits(ip).then_some(ip);
+        return reach.admits(ip).then(|| vec![ip]);
     }
     // Something v6-shaped that does not parse (a zone id, a malformed group) is
     // not a name either; refuse it rather than hand it to the resolver.
     if bare.contains(':') || !bare.contains('.') {
         return None;
     }
-    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((bare, 0)).await.ok()?.collect();
-    let first = addresses.first()?.ip();
-    if addresses.iter().any(|a| !reach.admits(a.ip())) {
+    let mut addresses: Vec<IpAddr> = tokio::net::lookup_host((bare, 0))
+        .await
+        .ok()?
+        .map(|a| a.ip())
+        .collect();
+    if addresses.is_empty() || addresses.iter().any(|ip| !reach.admits(*ip)) {
         return None;
     }
-    Some(first)
+    addresses.dedup();
+    Some(addresses)
 }
 
 /// Whether every address `hostname` names is public.
@@ -253,35 +259,35 @@ pub async fn assert_safe_http_url(raw: &str) -> anyhow::Result<Url> {
     Ok(vet_http_url(raw, Reach::Public).await?.0)
 }
 
-/// [`assert_safe_http_url`], keeping the address the verdict was made about.
-async fn vet_http_url(raw: &str, reach: Reach) -> anyhow::Result<(Url, IpAddr)> {
+/// [`assert_safe_http_url`], keeping the addresses the verdict was made about.
+async fn vet_http_url(raw: &str, reach: Reach) -> anyhow::Result<(Url, Vec<IpAddr>)> {
     let url = Url::parse(raw).map_err(|_| anyhow!("refusing to fetch malformed URL"))?;
     vet_url(url, reach).await
 }
 
-async fn vet_url(url: Url, reach: Reach) -> anyhow::Result<(Url, IpAddr)> {
+async fn vet_url(url: Url, reach: Reach) -> anyhow::Result<(Url, Vec<IpAddr>)> {
     if !matches!(url.scheme(), "http" | "https") {
         bail!("refusing to fetch {}: URL", url.scheme());
     }
     // Classify the parsed host, not its spelling: the URL parser has already
     // turned `0x7f.1` and `[::ffff:127.0.0.1]` into the addresses they mean.
-    let address = match url.host() {
-        Some(Host::Ipv4(ip)) => reach.admits(ip.into()).then_some(ip.into()),
-        Some(Host::Ipv6(ip)) => reach.admits(ip.into()).then_some(ip.into()),
+    let addresses = match url.host() {
+        Some(Host::Ipv4(ip)) => reach.admits(ip.into()).then(|| vec![ip.into()]),
+        Some(Host::Ipv6(ip)) => reach.admits(ip.into()).then(|| vec![ip.into()]),
         Some(Host::Domain(name)) => resolve_host(name, reach).await,
         None => None,
     };
-    let Some(address) = address else {
+    let Some(addresses) = addresses else {
         bail!(
             "refusing to fetch non-public host {}",
             url.host_str().unwrap_or_default()
         );
     };
-    Ok((url, address))
+    Ok((url, addresses))
 }
 
-/// The DNS override that aims a request for `url` at `address`, or `None` when
-/// the URL's host is already that literal address.
+/// The DNS override that aims a request for `url` at `addresses`, or `None` when
+/// the URL's host is already a literal address.
 ///
 /// The URL itself is not rewritten: the name stays in it, so `Host` still
 /// carries the original authority for virtual hosting, and TLS keeps the NAME
@@ -289,12 +295,15 @@ async fn vet_url(url: Url, reach: Reach) -> anyhow::Result<(Url, IpAddr)> {
 /// meant to talk to, and pinning the address must not become a way to accept
 /// the wrong certificate. Only the resolution is replaced. Pure so the test can
 /// check it; everything interesting about pinning is in what this returns.
-fn pinned_override(url: &Url, address: IpAddr) -> Option<(String, SocketAddr)> {
+fn pinned_override(url: &Url, addresses: &[IpAddr]) -> Option<(String, Vec<SocketAddr>)> {
     match url.host()? {
-        Host::Domain(name) => Some((
-            name.to_owned(),
-            SocketAddr::new(address, url.port_or_known_default()?),
-        )),
+        Host::Domain(name) => {
+            let port = url.port_or_known_default()?;
+            Some((
+                name.to_owned(),
+                addresses.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
+            ))
+        }
         Host::Ipv4(_) | Host::Ipv6(_) => None,
     }
 }
@@ -315,8 +324,8 @@ impl reqwest::dns::Resolve for RefuseResolve {
     }
 }
 
-/// A client that can only reach `address`, for one hop to `url`.
-fn pinned_client(url: &Url, address: IpAddr) -> anyhow::Result<reqwest::Client> {
+/// A client that can only reach `addresses`, for one hop to `url`.
+fn pinned_client(url: &Url, addresses: &[IpAddr]) -> anyhow::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         // Redirects are walked by hand in `guarded_fetch` so each Location is
         // re-vetted; a client that followed them itself would undo the guard.
@@ -326,14 +335,14 @@ fn pinned_client(url: &Url, address: IpAddr) -> anyhow::Result<reqwest::Client> 
         // the vetted address.
         .no_proxy()
         .dns_resolver(RefuseResolve);
-    if let Some((name, socket)) = pinned_override(url, address) {
-        builder = builder.resolve(&name, socket);
+    if let Some((name, sockets)) = pinned_override(url, addresses) {
+        builder = builder.resolve_to_addrs(&name, &sockets);
     }
     builder.build().context("building pinned HTTP client")
 }
 
 /// Walk an untrusted URL to its final response with the guard applied at every
-/// hop, pinning each connection to the address the verdict was made about.
+/// hop, pinning each connection to the addresses the verdict was made about.
 ///
 /// Shared by [`safe_fetch`] and [`safe_probe`] so there is exactly one place the
 /// guard lives. That is not tidiness: the GIF-variant probe used to call a bare
@@ -347,10 +356,10 @@ async fn guarded_fetch(
     headers: &HeaderMap,
     reach: Reach,
 ) -> anyhow::Result<reqwest::Response> {
-    let (mut target, mut address) = vet_http_url(raw, reach).await?;
+    let (mut target, mut addresses) = vet_http_url(raw, reach).await?;
     let mut hop = 0;
     loop {
-        let res = pinned_client(&target, address)?
+        let res = pinned_client(&target, &addresses)?
             .request(method.clone(), target.clone())
             .headers(headers.clone())
             .send()
@@ -370,7 +379,7 @@ async fn guarded_fetch(
             .ok()
             .and_then(|location| target.join(location).ok())
             .ok_or_else(|| anyhow!("refusing to fetch malformed URL"))?;
-        (target, address) = vet_url(next, reach).await?;
+        (target, addresses) = vet_url(next, reach).await?;
         hop += 1;
     }
 }
@@ -858,23 +867,27 @@ mod tests {
     }
 
     #[test]
-    fn pins_a_name_to_the_address_keeping_the_url_and_port() {
+    fn pins_a_name_to_every_vetted_address_keeping_the_url_and_port() {
         let url = Url::parse("https://cdn.example.com/a/b.png?x=1").unwrap();
-        let (name, socket) = pinned_override(&url, "93.184.216.34".parse().unwrap()).unwrap();
+        let (name, sockets) = pinned_override(&url, &["93.184.216.34".parse().unwrap()]).unwrap();
         assert_eq!(name, "cdn.example.com");
-        assert_eq!(socket, "93.184.216.34:443".parse().unwrap());
+        assert_eq!(sockets, ["93.184.216.34:443".parse().unwrap()]);
 
         let url = Url::parse("https://cdn.example.com:8443/a").unwrap();
-        let (name, socket) = pinned_override(&url, "2606:4700::1111".parse().unwrap()).unwrap();
+        let addresses = ["2606:4700::1111".parse().unwrap(), "93.184.216.34".parse().unwrap()];
+        let (name, sockets) = pinned_override(&url, &addresses).unwrap();
         assert_eq!(name, "cdn.example.com");
-        assert_eq!(socket, "[2606:4700::1111]:8443".parse().unwrap());
+        assert_eq!(
+            sockets,
+            ["[2606:4700::1111]:8443".parse().unwrap(), "93.184.216.34:8443".parse().unwrap()]
+        );
     }
 
     #[test]
     fn leaves_an_ip_literal_url_unpinned_because_it_is_the_address() {
         let url = Url::parse("http://93.184.216.34/x").unwrap();
         assert_eq!(
-            pinned_override(&url, "93.184.216.34".parse().unwrap()),
+            pinned_override(&url, &["93.184.216.34".parse().unwrap()]),
             None
         );
     }
@@ -887,7 +900,7 @@ mod tests {
         let server = serve(|_| Reply::body("text/plain", "ok")).await;
         let port = Url::parse(&server.url).unwrap().port().unwrap();
         let url = Url::parse(&format!("http://pinned.example.invalid:{port}/x")).unwrap();
-        let res = pinned_client(&url, IpAddr::V4(Ipv4Addr::LOCALHOST))
+        let res = pinned_client(&url, &[IpAddr::V4(Ipv4Addr::LOCALHOST)])
             .unwrap()
             .get(url.clone())
             .send()
@@ -900,12 +913,29 @@ mod tests {
         );
     }
 
+    // A first address that doesn't answer (IPv6 on a host without it, one dead A
+    // record) is passed over for the next, as an unpinned client would.
+    #[tokio::test]
+    async fn a_pinned_client_reaches_the_next_address_when_one_refuses() {
+        let server = serve(|_| Reply::body("text/plain", "ok")).await;
+        let port = Url::parse(&server.url).unwrap().port().unwrap();
+        let url = Url::parse(&format!("http://pinned.example.invalid:{port}/x")).unwrap();
+        let dead = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let res = pinned_client(&url, &[dead, IpAddr::V4(Ipv4Addr::LOCALHOST)])
+            .unwrap()
+            .get(url.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.text().await.unwrap(), "ok");
+    }
+
     // And the other half: any name the pin does not cover gets no resolution at
     // all, rather than a second one the attacker's nameserver gets to answer.
     #[tokio::test]
     async fn a_pinned_client_refuses_a_name_it_was_not_pinned_to() {
         let pinned = Url::parse("http://media.example.com/").unwrap();
-        let client = pinned_client(&pinned, "93.184.216.34".parse().unwrap()).unwrap();
+        let client = pinned_client(&pinned, &["93.184.216.34".parse().unwrap()]).unwrap();
         assert!(
             client
                 .get("http://localhost.example.com/")
