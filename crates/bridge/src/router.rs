@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use concord::community::ChannelView;
+use concord::guestbook::{OwnNickname, Picture, WantedPicture};
 use concord::judge::{FUTURE_HOLD_MS, Verdict, is_beyond_horizon, is_held_ahead};
 use concord::kinds;
 use nostr::prelude::Keys;
 use regex::Regex;
-use serde_json::json;
 
 use crate::blossom::BlobPort;
 use crate::client::{ConcordClient, OpenedChat, SendChat, has_proxy_tag, now_ms, proxy_tag};
@@ -206,8 +206,9 @@ pub struct BridgeRouter {
     profiles: Arc<dyn ProfileResolver>,
     self_ids: SelfIds,
     options: RouterOptions,
-    /// discord user id -> last published "name|avatar" (skip republishing).
-    published_profiles: Mutex<HashMap<String, String>>,
+    /// discord user id -> the "Guestbook epoch|name|avatar" its puppet's
+    /// Nickname was last seen to show.
+    named_puppets: Mutex<HashMap<String, String>>,
     /// `<discord user id>:<root epoch>` whose puppet's Join was seen to this run.
     joined_puppets: Mutex<HashSet<String>>,
     /// The bridged Role last given, or found held, for the awaiting notice.
@@ -262,7 +263,7 @@ impl BridgeRouter {
             profiles,
             self_ids,
             options,
-            published_profiles: Mutex::default(),
+            named_puppets: Mutex::default(),
             joined_puppets: Mutex::default(),
             admitted_role: Mutex::default(),
             refusals_noticed: Mutex::default(),
@@ -303,22 +304,85 @@ impl BridgeRouter {
         true
     }
 
-    /// Keep the puppet's kind 0 in step with the Discord identity so Armada
-    /// shows the person's name and avatar instead of an anonymous key. Failure
-    /// is tolerable (the message still bridges); it retries on the next change.
-    async fn sync_puppet_profile(&self, author: &DiscordUserRef, keys: &Keys) -> anyhow::Result<()> {
-        let fingerprint = format!("{}|{}", author.display, author.avatar_url.as_deref().unwrap_or(""));
-        if self.published_profiles.lock().unwrap_or_else(|e| e.into_inner()).get(&author.id) == Some(&fingerprint) {
+    /// Name the puppet as on Discord, avatar and all, by its own Nickname in
+    /// the community (CORD-04 §10): sealed on the Guestbook, the picture
+    /// encrypted on Blossom, so nothing about the person is published outside
+    /// it. Written when the Discord name or avatar changed, so an Armada
+    /// moderator's rename stands until one does, and carried onto a
+    /// Refounding's new epoch. Failure is tolerable (the message still
+    /// bridges): it's tried again on the puppet's next message.
+    async fn sync_puppet_nickname(&self, author: &DiscordUserRef, keys: &Keys) -> anyhow::Result<()> {
+        let live = self.client.community().current_guestbook_stream().pk_hex();
+        let fingerprint = format!("{live}|{}|{}", author.display, author.avatar_url.as_deref().unwrap_or(""));
+        if self.named_puppets.lock().unwrap_or_else(|e| e.into_inner()).get(&author.id) == Some(&fingerprint) {
             return Ok(());
         }
-        let mut meta = json!({ "name": author.display });
-        if let Some(picture) = &author.avatar_url {
-            meta["picture"] = json!(picture);
+        let pk = keys.public_key().to_hex();
+        let nick = concord::guestbook::nickname_from(&author.display);
+        let avatar = self.puppet_avatar(author).await;
+        let ox = avatar.as_ref().map(|(image, _)| concord::media::sha256_hex(image));
+        let wanted = match (&author.avatar_url, &ox) {
+            (None, _) => WantedPicture::None,
+            (Some(_), Some(ox)) => WantedPicture::Image(ox),
+            (Some(_), None) => WantedPicture::Keep,
+        };
+        let Some(mut decision) = self.client.own_nickname(&pk, &nick, wanted) else { return Ok(()) };
+        let upload = match (&decision, avatar) {
+            (OwnNickname::Write { keep: None }, Some(avatar)) => Some(avatar),
+            _ => None,
+        };
+        let mut picture = None;
+        if let Some((image, mime)) = upload {
+            match self.upload_picture(&image, &mime, keys).await {
+                Ok(uploaded) => picture = Some(uploaded),
+                // The standing picture stays, rather than the puppet unnamed.
+                Err(error) => {
+                    tracing::warn!(user = %author.id, error = %format!("{error:#}"), "puppet picture upload failed");
+                    decision = self.client.own_nickname(&pk, &nick, WantedPicture::Keep).unwrap_or(OwnNickname::Stands);
+                }
+            }
         }
-        meta["about"] = json!("Bridged from Discord by armada-bridge.");
-        self.client.publish_profile(keys, &meta).await?;
-        self.published_profiles.lock().unwrap_or_else(|e| e.into_inner()).insert(author.id.clone(), fingerprint);
+        match decision {
+            OwnNickname::Stands => {}
+            OwnNickname::Barred => tracing::debug!(user = %author.id, "the puppet may not name itself in this community"),
+            OwnNickname::Carry(rumor) => {
+                self.client.publish_guestbook(&rumor, keys).await?;
+            }
+            OwnNickname::Write { keep } => {
+                let rumor = concord::guestbook::nickname(&pk, &pk, &nick, now_ms(), None, picture.or(keep).as_ref());
+                self.client.publish_guestbook(&rumor, keys).await?;
+            }
+        }
+        self.named_puppets.lock().unwrap_or_else(|e| e.into_inner()).insert(author.id.clone(), fingerprint);
         Ok(())
+    }
+
+    /// The puppet's Discord avatar as an image for its picture: `None` with no
+    /// Blossom to put it on, or when it won't fetch as a small image.
+    async fn puppet_avatar(&self, author: &DiscordUserRef) -> Option<(Vec<u8>, String)> {
+        let blobs = self.options.blobs.as_ref()?;
+        let url = author.avatar_url.as_deref()?;
+        let sized = format!("{url}{}size=256", if url.contains('?') { '&' } else { '?' });
+        match blobs.download(&sized, concord::guestbook::PICTURE_WRITE_MAX_BYTES).await {
+            Ok((image, mime)) => {
+                let mime = if mime == "application/octet-stream" { mime_from_url(url).map(str::to_owned).unwrap_or(mime) } else { mime };
+                mime.starts_with("image/").then_some((image, mime))
+            }
+            Err(error) => {
+                tracing::debug!(user = %author.id, error = %format!("{error:#}"), "couldn't fetch a puppet's avatar");
+                None
+            }
+        }
+    }
+
+    /// Encrypt an image as a Community's icon is and put it on Blossom, as a
+    /// Nickname's picture (CORD-04 §10).
+    async fn upload_picture(&self, image: &[u8], mime: &str, author: &Keys) -> anyhow::Result<Picture> {
+        let blobs = self.options.blobs.as_ref().ok_or_else(|| anyhow::anyhow!("no Blossom server"))?;
+        let (ciphertext, key) = concord::media::encrypt(image);
+        let uploaded = blobs.upload(&ciphertext, mime, author).await?;
+        let (x, ox) = (concord::media::sha256_hex(&ciphertext), concord::media::sha256_hex(image));
+        Ok(Picture::new(&with_extension(&uploaded.url, mime), mime, &x, &ox, &key, &[]))
     }
 
     /// Guestbook join (kind 3306) when a puppet speaks and the Guestbook holds
@@ -458,10 +522,10 @@ impl BridgeRouter {
             // Joined, and named as on Discord, so Armada's moderators find
             // them among the members awaiting approval.
             if refused.awaiting || admitted.is_some() {
-                if let Err(error) = self.sync_puppet_profile(&msg.author, &puppet.keys).await {
-                    tracing::warn!(user = %msg.author.id, error = %format!("{error:#}"), "puppet profile publish failed");
-                }
                 self.publish_puppet_join(&msg.author.id, &puppet.keys, None).await;
+                if let Err(error) = self.sync_puppet_nickname(&msg.author, &puppet.keys).await {
+                    tracing::warn!(user = %msg.author.id, error = %format!("{error:#}"), "puppet Nickname publish failed");
+                }
             }
             self.notice_refusal(link, &refused).await;
             return Ok(None);
@@ -482,10 +546,10 @@ impl BridgeRouter {
             return Ok(None);
         }
 
-        if let Err(error) = self.sync_puppet_profile(&msg.author, &puppet.keys).await {
-            tracing::warn!(user = %msg.author.id, error = %format!("{error:#}"), "puppet profile publish failed");
-        }
         self.publish_puppet_join(&msg.author.id, &puppet.keys, msg.timestamp_ms).await;
+        if let Err(error) = self.sync_puppet_nickname(&msg.author, &puppet.keys).await {
+            tracing::warn!(user = %msg.author.id, error = %format!("{error:#}"), "puppet Nickname publish failed");
+        }
         if let Some(reference) = &msg.referenced_message_id {
             // NIP-C7 inline quote-reply naming the mapped rumor and its author.
             // An unmapped reference (pre-bridge history) degrades to a bare message.
@@ -587,8 +651,8 @@ impl BridgeRouter {
         if self.refused(&channel, &puppet.keys, kinds::REACTION, link).await {
             return Ok(None);
         }
-        if let Err(error) = self.sync_puppet_profile(&reaction.user, &puppet.keys).await {
-            tracing::warn!(user = %reaction.user.id, error = %format!("{error:#}"), "puppet profile publish failed");
+        if let Err(error) = self.sync_puppet_nickname(&reaction.user, &puppet.keys).await {
+            tracing::warn!(user = %reaction.user.id, error = %format!("{error:#}"), "puppet Nickname publish failed");
         }
         let mut tags = vec![
             vec!["e".into(), row.concord_rumor_id.clone()],

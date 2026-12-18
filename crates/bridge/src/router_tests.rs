@@ -182,6 +182,25 @@ impl Harness {
         self.relay.published().into_iter().filter(|e| e.kind == Kind::Custom(kind)).collect()
     }
 
+    /// Read the Guestbook whole, as a start does, keeping the harness's fold.
+    async fn read_guestbook(&self) {
+        let fold = (*self.client.folded().unwrap()).clone();
+        self.client.sync_control().await.unwrap();
+        self.client.set_folded(fold);
+    }
+
+    /// Every Guestbook rumor published at the live epoch, of `kind`, oldest first.
+    fn guestbook_of_kind(&self, kind: u16) -> Vec<Rumor> {
+        let gb: StreamKey = self.client.community().current_guestbook_stream();
+        self.relay
+            .published()
+            .iter()
+            .filter(|e| e.pubkey == gb.pk)
+            .map(|e| concord::stream::open_plane_wrap(e, &gb, concord::kinds::Plane::Guestbook).unwrap().rumor)
+            .filter(|r| r.kind == kind)
+            .collect()
+    }
+
     /// A member's rumor in this channel, as the subscription would deliver it.
     fn chat(&self, author: &Keys, kind: u16, content: &str, extra: Vec<Vec<String>>) -> OpenedChat {
         let mut tags = concord::stream::channel_binding_tags(&self.channel.id_hex, 0);
@@ -285,16 +304,43 @@ async fn skips_own_webhooks_own_application_other_bots_and_disabled_links() {
 }
 
 #[tokio::test]
-async fn publishes_the_puppet_profile_once_and_again_when_it_changes() {
-    let h = harness();
-    h.router.on_discord_message(discord_msg(), &h.link).await.unwrap();
-    h.router.on_discord_message(DiscordInboundMessage { id: "2".into(), ..discord_msg() }, &h.link).await.unwrap();
-    assert_eq!(h.published_of_kind(0).len(), 1);
-    let renamed = DiscordInboundMessage { id: "3".into(), author: DiscordUserRef { display: "mk2".into(), ..discord_msg().author }, ..discord_msg() };
+async fn names_the_puppet_by_its_own_nickname_with_its_avatar_once_and_again_when_it_changes() {
+    let h = with_blobs();
+    h.read_guestbook().await;
+    let avatar = format!("https://cdn.discordapp.com/avatars/{USER}/abc.png");
+    let image = b"\x89PNG the avatar".to_vec();
+    h.blobs.blobs.lock().unwrap().insert(format!("{avatar}?size=256"), (image.clone(), "image/png".into()));
+    let author = DiscordUserRef { avatar_url: Some(avatar), ..discord_msg().author };
+    h.router.on_discord_message(DiscordInboundMessage { author: author.clone(), ..discord_msg() }, &h.link).await.unwrap();
+    h.router.on_discord_message(DiscordInboundMessage { id: "2".into(), author: author.clone(), ..discord_msg() }, &h.link).await.unwrap();
+    assert!(h.published_of_kind(0).is_empty(), "nothing about the person is published outside the community");
+    let named = h.guestbook_of_kind(kinds::NICKNAME);
+    assert_eq!(named.len(), 1);
+    let puppet = h.puppets.get(USER).unwrap().pk;
+    assert_eq!((named[0].content.as_str(), named[0].pubkey.as_str(), named[0].tag_value("p")), ("mk", puppet.as_str(), Some(puppet.as_str())));
+    let picture = Picture::read(&named[0].tags).unwrap().expect("the avatar rides it");
+    let (blob, _) = h.blobs.uploads.lock().unwrap()[0].clone();
+    assert_eq!(picture.open(&blob), Some(image), "encrypted as a Community's icon is");
+    assert_eq!(h.client.guestbook_view().unwrap().pictures.get(&puppet), Some(&picture));
+
+    let renamed = DiscordInboundMessage { id: "3".into(), author: DiscordUserRef { display: "mk2".into(), ..author }, ..discord_msg() };
     h.router.on_discord_message(renamed, &h.link).await.unwrap();
-    let profiles = h.published_of_kind(0);
-    assert_eq!(profiles.len(), 2);
-    assert!(profiles[1].content.contains("\"mk2\""));
+    let named = h.guestbook_of_kind(kinds::NICKNAME);
+    assert_eq!(named.len(), 2);
+    assert_eq!(named[1].content, "mk2");
+    assert_eq!(Picture::read(&named[1].tags), Ok(Some(picture)), "the picture rides the rename");
+    assert_eq!(h.blobs.uploads.lock().unwrap().len(), 1, "and isn't put up again");
+}
+
+#[tokio::test]
+async fn names_a_puppet_whose_avatar_wont_fetch_all_the_same() {
+    let h = with_blobs();
+    h.read_guestbook().await;
+    let author = DiscordUserRef { avatar_url: Some("https://cdn.discordapp.com/avatars/1/gone.png".into()), ..discord_msg().author };
+    h.router.on_discord_message(DiscordInboundMessage { author, ..discord_msg() }, &h.link).await.unwrap();
+    let named = h.guestbook_of_kind(kinds::NICKNAME);
+    assert_eq!(named.len(), 1);
+    assert_eq!((named[0].content.as_str(), Picture::read(&named[0].tags)), ("mk", Ok(None)));
 }
 
 #[tokio::test]
@@ -302,8 +348,7 @@ async fn publishes_one_guestbook_join_per_puppet() {
     let h = harness();
     h.router.on_discord_message(discord_msg(), &h.link).await.unwrap();
     h.router.on_discord_message(DiscordInboundMessage { id: "2".into(), ..discord_msg() }, &h.link).await.unwrap();
-    let gb: StreamKey = h.client.community().current_guestbook_stream();
-    assert_eq!(h.relay.published().iter().filter(|e| e.pubkey == gb.pk).count(), 1);
+    assert_eq!(h.guestbook_of_kind(kinds::JOIN_LEAVE).len(), 1);
 }
 
 #[tokio::test]
@@ -605,6 +650,7 @@ impl Harness {
 async fn a_discord_member_posts_once_an_armada_moderator_approves_them() {
     let h = harness();
     let gate = h.gate();
+    h.read_guestbook().await;
     let puppet = h.puppets.get(USER).unwrap();
 
     // Not approved yet: nothing is posted, but the puppet joins under its
@@ -612,9 +658,9 @@ async fn a_discord_member_posts_once_an_armada_moderator_approves_them() {
     assert_eq!(h.router.on_discord_message(discord_msg(), &h.link).await.unwrap(), None);
     assert_eq!(h.router.on_discord_message(DiscordInboundMessage { id: "2".into(), ..discord_msg() }, &h.link).await.unwrap(), None);
     assert!(h.chats().is_empty() && h.writes_at(&gate).is_empty());
-    let gb: StreamKey = h.client.community().current_guestbook_stream();
-    assert_eq!(h.relay.published().iter().filter(|e| e.pubkey == gb.pk).count(), 1, "joined once");
-    assert_eq!(h.published_of_kind(0).len(), 1, "named as on Discord");
+    assert_eq!(h.guestbook_of_kind(kinds::JOIN_LEAVE).len(), 1, "joined once");
+    let named: Vec<String> = h.guestbook_of_kind(kinds::NICKNAME).into_iter().map(|r| r.content).collect();
+    assert_eq!(named, ["mk"], "named as on Discord");
     let sent = h.sent();
     assert_eq!(sent.len(), 1, "the Discord channel is told once");
     assert!(sent[0].content.contains("Awaiting approval"), "{}", sent[0].content);

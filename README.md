@@ -7,9 +7,12 @@ community can talk with its Armada counterpart before anyone migrates.
 
 Messages from Discord arrive in Armada signed by a puppet key derived
 deterministically per Discord user, so each person keeps one stable identity
-across every channel bridged between the same server and community. Messages
-from Armada arrive in Discord through a webhook wearing the member's kind 0
-name and avatar.
+across every channel bridged between the same server and community. A puppet
+is named by its own community Nickname, its Discord avatar riding it as an
+encrypted picture (CORD-04 §10), so nothing about the person is published
+outside the community. Messages from Armada arrive in Discord through a
+webhook wearing the member's Nickname, else their kind 0 name, and their kind
+0 avatar.
 
 **Bridged messages leave end-to-end encryption.** Anything mirrored into
 Discord is plaintext to Discord. The Armada side gates a link behind an
@@ -77,8 +80,9 @@ never bridged without its community's consent.
 Not yet: severance detection is partial (a Refounding that leaves the bridge
 out, or a Kick, pauses it; a ban without one, or a dissolution, doesn't yet);
 a post mirrored to Discord isn't taken back when a ledger stop or a departure
-means it no longer stands on Armada; Discord-side commands are parsed from
-message text rather than registered as slash commands. The owner of an imported community gets its
+means it no longer stands on Armada; an Armada member's Nickname picture isn't
+shown on Discord, whose webhooks take only a public avatar URL; Discord-side
+commands are parsed from message text rather than registered as slash commands. The owner of an imported community gets its
 staff write key by signing a Grant to themselves in the browser, since on Roles
 v2 nobody else may sign one naming them; CORD-04 §3 assumes an owner already
 holds the key, so the `control_wrap` that Grant carries is adopted by Armada and

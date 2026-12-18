@@ -16,7 +16,10 @@ use concord::community::{ChannelView, Membership};
 use concord::control::{FoldedControl, fold_control, seal_edition};
 use concord::grant::GrantBlocked;
 use concord::edition::{Edition, parse_edition};
-use concord::guestbook::{Coalesced, FoldedTimeout, GuestbookHistory, GuestbookOpts, MemberState, TimeoutBook, coalesce, fold_nicknames, fold_timeouts, guestbook_history};
+use concord::guestbook::{
+    Coalesced, FoldedTimeout, GuestbookHistory, GuestbookOpts, MemberState, OwnNickname, Picture, TimeoutBook, WantedPicture, coalesce, fold_identities, fold_timeouts,
+    guestbook_history,
+};
 use concord::invite::{InviteBundle, parse_invite_link, resolve_bundle};
 use concord::judge::{Post, Verdict, judge_post};
 use concord::kinds::{self, Plane};
@@ -250,6 +253,8 @@ pub struct GuestbookView {
     pub members: HashMap<String, Coalesced>,
     /// The Nicknames members go by here (CORD-04 §10), from the live epoch.
     pub nicknames: HashMap<String, String>,
+    /// The pictures riding them.
+    pub pictures: HashMap<String, Picture>,
 }
 
 /// The reading of the Guestbook last made, the fold and generation it read.
@@ -640,10 +645,10 @@ impl ConcordClient {
         let cid = self.community().id();
         let view = self.read_guestbook(&f, |opened, opts| {
             let here: Vec<Opened> = opened.iter().filter(|e| opts.live_pk.as_ref() == Some(&e.stream_pk)).cloned().collect();
-            let nicknames = fold_nicknames(&here, now_ms(), &f.banned, &timeouts, |actor, target, citation| {
+            let shown = fold_identities(&here, now_ms(), &f.banned, &timeouts, |actor, target, citation| {
                 concord::guestbook::may_name(&f, actor, target) && (actor == target || f.citation_satisfied(&cid, actor, citation))
             });
-            GuestbookView { history: guestbook_history(opened, opts), members: coalesce(opened, opts), nicknames }
+            GuestbookView { history: guestbook_history(opened, opts), members: coalesce(opened, opts), nicknames: shown.nicknames, pictures: shown.pictures }
         });
         let view = Arc::new(view);
         *cache = Some((f, generation, view.clone()));
@@ -687,6 +692,24 @@ impl ConcordClient {
     /// The Nickname `pk` goes by in this community (CORD-04 §10), if any.
     pub fn nickname(&self, pk: &str) -> Option<String> {
         self.guestbook_view()?.nicknames.get(pk).cloned()
+    }
+
+    /// What `pk`'s own Nickname needs to show `nick` and `picture` (CORD-04
+    /// §10), judged against the Guestbook read whole: `None` until it is.
+    pub fn own_nickname(&self, pk: &str, nick: &str, picture: WantedPicture) -> Option<OwnNickname> {
+        let f = self.folded()?;
+        let opened: Vec<Opened> = {
+            let book = self.guestbook.read().unwrap_or_else(|e| e.into_inner());
+            if !book.whole {
+                return None;
+            }
+            book.entries.values().cloned().collect()
+        };
+        let community = self.community();
+        let (cid, live) = (community.id(), community.current_guestbook_stream().pk_hex());
+        Some(concord::guestbook::own_nickname(&opened, &live, pk, nick, picture, now_ms(), &f.banned, &self.timeouts(), |actor, target, citation| {
+            concord::guestbook::may_name(&f, actor, target) && (actor == target || f.citation_satisfied(&cid, actor, citation))
+        }))
     }
 
     /// Publish `author`'s Guestbook Join (the primary's by default), dated
@@ -847,8 +870,9 @@ impl ConcordClient {
         Ok(event)
     }
 
-    /// A kind-0 profile for an identity (puppets: Discord name and avatar). A
-    /// plain event: Armada resolves member profiles from the community relays.
+    /// The primary's kind-0 profile: the bridge is a public service, named
+    /// wherever it's met. Puppets are named by their Nickname instead, inside
+    /// the community only (`BridgeRouter`).
     pub async fn publish_profile(&self, author: &Keys, meta: &Value) -> anyhow::Result<()> {
         self.publish_signed(author, 0, meta.to_string(), vec![]).await.map(drop)
     }
@@ -860,6 +884,15 @@ impl ConcordClient {
     pub async fn publish_dm_relays(&self, author: &Keys, relays: &[String]) -> anyhow::Result<()> {
         let tags = relays.iter().map(|url| vec!["relay".to_string(), url.clone()]).collect();
         self.publish_signed(author, kinds::DM_RELAYS, String::new(), tags).await.map(drop)
+    }
+
+    /// Publish `author`'s Guestbook rumor at the live epoch, and hold it as read.
+    pub async fn publish_guestbook(&self, rumor: &Rumor, author: &Keys) -> anyhow::Result<Event> {
+        let community = self.community();
+        let wrap = seal_and_wrap(rumor, Plane::Guestbook, &community.current_guestbook_stream(), author, WrapOptions::default())?;
+        self.relays.publish(&wrap).await?;
+        self.take_guestbook(&wrap, &community.guestbook_streams());
+        Ok(wrap)
     }
 
     /// A Guestbook join (kind 3306) for an identity: the primary by default, or a

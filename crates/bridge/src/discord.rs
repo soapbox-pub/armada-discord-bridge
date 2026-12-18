@@ -847,9 +847,9 @@ fn command_message(m: &Message) -> CommandMessage {
 /// Server nickname, else global display name, else username.
 ///
 /// Reactions use the nickname too (the TS adapter used only the global name
-/// there): the router republishes the puppet's kind 0 whenever the display
-/// changes, so two different names for one person on messages and reactions
-/// would flip the profile back and forth.
+/// there): the router names the puppet anew whenever the display changes, so
+/// two different names for one person on messages and reactions would flip
+/// its Nickname back and forth.
 fn user_ref(user: &User, nick: Option<&str>) -> DiscordUserRef {
     DiscordUserRef {
         id: user.id.to_string(),
