@@ -158,6 +158,7 @@ export function ImportProgress() {
             {(status.staffKeyOwed || status.anchorOwed) && (
               <OwnerSignaturesCard
                 importId={status.importId}
+                communityName={plan.communityName}
                 staffKey={Boolean(status.staffKeyOwed)}
                 anchor={Boolean(status.anchorOwed)}
                 onDone={() => setPoll((n) => n + 1)}
@@ -266,6 +267,7 @@ export function ImportProgress() {
           {(status.staffKeyOwed || status.anchorOwed) && (
             <OwnerSignaturesCard
               importId={status.importId}
+              communityName={plan.communityName}
               staffKey={Boolean(status.staffKeyOwed)}
               anchor={Boolean(status.anchorOwed)}
               onDone={() => setPoll((n) => n + 1)}
@@ -335,7 +337,19 @@ function Box({ title, children }: { title: string; children: ReactNode }) {
  * which apps that verify invites let nobody join it. Imports from before the
  * wizard asked for them owe them.
  */
-function OwnerSignaturesCard({ importId, staffKey, anchor, onDone }: { importId: string; staffKey: boolean; anchor: boolean; onDone: () => void }) {
+function OwnerSignaturesCard({
+  importId,
+  communityName,
+  staffKey,
+  anchor,
+  onDone,
+}: {
+  importId: string;
+  communityName: string;
+  staffKey: boolean;
+  anchor: boolean;
+  onDone: () => void;
+}) {
   const login = useNostrLogin([]);
   const [busy, setBusy] = useState<"staffKey" | "anchor" | null>(null);
   const [error, setError] = useState("");
@@ -372,22 +386,25 @@ function OwnerSignaturesCard({ importId, staffKey, anchor, onDone }: { importId:
               Until you sign the community's details, apps that verify invites won't let anyone join it. Nothing about it changes.
             </p>
           )}
-          <p className="text-xs text-muted-foreground">Log in with the key that owns it; it signs here in your browser and never reaches the portal.</p>
+          {!login.pk && (
+            <p className="text-xs text-muted-foreground">Log in with the key that owns it. It signs on your device and never reaches the portal.</p>
+          )}
         </div>
       </div>
-      <NostrLogin login={login} />
+      <NostrLogin login={login} description={<>Use the key that owns <span className="text-foreground">{communityName}</span>.</>} />
       {error && (
         <Alert variant="destructive">
           <AlertDescription className="text-xs">{error}</AlertDescription>
         </Alert>
       )}
-      {staffKey && (
-        <Button className="w-full clip-corner-lg" disabled={!login.pk || busy !== null} onClick={() => void sign("staffKey")}>
+      {/* One action at a time: the signatures appear once there is a key to sign with. */}
+      {login.pk && staffKey && (
+        <Button className="w-full" disabled={busy !== null} onClick={() => void sign("staffKey")}>
           {busy === "staffKey" ? <Loader2 className="animate-spin" /> : <KeyRound />} Sign for the staff key
         </Button>
       )}
-      {anchor && (
-        <Button className="w-full clip-corner-lg" disabled={!login.pk || busy !== null} onClick={() => void sign("anchor")}>
+      {login.pk && anchor && (
+        <Button className="w-full" disabled={busy !== null} onClick={() => void sign("anchor")}>
           {busy === "anchor" ? <Loader2 className="animate-spin" /> : <ShieldCheck />} Sign the community's details
         </Button>
       )}

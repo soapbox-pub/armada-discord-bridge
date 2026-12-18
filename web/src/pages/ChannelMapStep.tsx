@@ -501,7 +501,7 @@ export function ConfirmStep() {
             <p className="text-xs text-muted-foreground">
               {adminNow ? "Log in with an Armada key that can manage channels." : "You'll get a code to send in Armada."}
             </p>
-            {adminNow && <NostrLogin login={login} />}
+            {adminNow && <NostrLogin login={login} description="Use an Armada key that can manage channels." />}
           </div>
 
           <Button size="lg" className="w-full clip-corner-lg" disabled={!ready || !!busy} onClick={() => void submit()}>

@@ -1,5 +1,5 @@
 import { ArrowLeft, X } from "lucide-react";
-import { useCallback, useEffect, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
 import { AsciiSea } from "@/components/brand/AsciiSea";
@@ -55,10 +55,16 @@ export function WizardShell({
   onClose?: () => void;
   children: ReactNode;
 }) {
+  const root = useRef<HTMLDivElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     if (!onClose) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !document.querySelector("[role=alertdialog]")) onClose();
+      if (e.key !== "Escape" || document.querySelector("[role=alertdialog], [role=menu]")) return;
+      // Only the topmost shell closes: the login screen opens one over a step.
+      const shells = document.querySelectorAll("[data-wizard-shell]");
+      if (shells[shells.length - 1] === root.current) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -66,12 +72,12 @@ export function WizardShell({
 
   // Each step starts at the top, like the page it is.
   useEffect(() => {
-    document.getElementById("wizard-scroll")?.scrollTo(0, 0);
+    scroller.current?.scrollTo(0, 0);
   }, [stepKey]);
 
   const pct = total > 0 ? ((index + 1) / total) * 100 : 100;
   return (
-    <div className="fixed inset-0 flex flex-col bg-background">
+    <div ref={root} data-wizard-shell className="fixed inset-0 flex flex-col bg-background">
       <AsciiSea />
 
       {total > 0 && (
@@ -99,7 +105,7 @@ export function WizardShell({
       </div>
 
       {/* Stable gutter so a step growing past the viewport doesn't shift the column sideways. */}
-      <div id="wizard-scroll" className="relative z-10 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
+      <div ref={scroller} className="relative z-10 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
         <div
           key={stepKey}
           className={cn(

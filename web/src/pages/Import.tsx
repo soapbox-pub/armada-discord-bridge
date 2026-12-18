@@ -315,7 +315,7 @@ function ReviewStep() {
         <ErrorLine error={error} />
 
         <Section title="Your Armada account" hint="The new community is owned by this key, like any community you create in Armada.">
-          <NostrLogin login={login} />
+          <NostrLogin login={login} description="Use the key that will own the new community." />
         </Section>
 
         <Section

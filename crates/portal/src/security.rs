@@ -27,6 +27,22 @@ use url::Url;
 /// a test for exactly that.
 pub const SPA_RELAYS: [&str; 3] = ["wss://purplepag.es", "wss://relay.damus.io", "wss://relay.ditto.pub"];
 
+/// Relays the SPA reaches a remote signer (NIP-46) on, for the owner's login.
+/// Must match SIGNER_RELAYS in web/src/lib/signerRelays.ts, for the same reason
+/// and with the same kind of test.
+pub const SIGNER_RELAYS: [&str; 5] = ["wss://relay.ditto.pub", "wss://relay.damus.io", "wss://relay.nsec.app", "wss://relay.primal.net", "wss://nos.lol"];
+
+/// Every relay the SPA may open a socket to, each once.
+fn connect_relays() -> Vec<&'static str> {
+    let mut relays: Vec<&str> = Vec::new();
+    for relay in SPA_RELAYS.into_iter().chain(SIGNER_RELAYS) {
+        if !relays.contains(&relay) {
+            relays.push(relay);
+        }
+    }
+    relays
+}
+
 pub fn csp() -> String {
     [
         "default-src 'none'".to_owned(),
@@ -40,7 +56,7 @@ pub fn csp() -> String {
         "font-src 'self'".to_owned(),
         // The interesting line: script injected into the portal has nowhere to
         // send what it steals.
-        format!("connect-src 'self' {}", SPA_RELAYS.join(" ")),
+        format!("connect-src 'self' {}", connect_relays().join(" ")),
         "form-action 'self'".to_owned(),
         "frame-ancestors 'none'".to_owned(),
         "base-uri 'none'".to_owned(),
@@ -228,6 +244,17 @@ mod tests {
         assert_eq!(ours, declared);
         for relay in declared {
             assert!(directive("connect-src").contains(relay));
+        }
+    }
+
+    #[test]
+    fn lists_exactly_the_relays_a_remote_signer_is_reached_on() {
+        let source = std::fs::read_to_string(web().join("src/lib/signerRelays.ts")).unwrap();
+        let re = regex::Regex::new(r#""(wss://[^"]+)""#).unwrap();
+        let declared: Vec<&str> = re.captures_iter(&source).map(|c| c.get(1).unwrap().as_str()).collect();
+        assert_eq!(SIGNER_RELAYS.to_vec(), declared);
+        for relay in declared {
+            assert!(directive("connect-src").split_whitespace().any(|s| s == relay));
         }
     }
 

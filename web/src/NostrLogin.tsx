@@ -1,16 +1,27 @@
-import { KeyRound, Loader2, LogIn, Puzzle } from "lucide-react";
+import { KeyRound, LogIn } from "lucide-react";
+import { useState, type ReactNode } from "react";
 
+import { LoginScreen } from "@/components/LoginScreen";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import type { useNostrLogin } from "./useNostrLogin";
+import { cn } from "@/lib/utils";
+import type { NostrLoginState } from "./useNostrLogin";
 
-/** The login card (disconnected) or account chip (connected), after armada's LoginDialog. */
-export function NostrLogin(props: { login: ReturnType<typeof useNostrLogin> }) {
-  const { login } = props;
+const METHOD: Record<NonNullable<NostrLoginState["method"]>, string> = {
+  extension: "extension",
+  signer: "remote signer",
+  nsec: "your key",
+};
+
+/**
+ * Armada's Log in button, opening its login screen; once logged in, who is.
+ * `description` tells the screen which key this needs.
+ */
+export function NostrLogin({ login, description, className }: { login: NostrLoginState; description?: ReactNode; className?: string }) {
+  const [open, setOpen] = useState(false);
 
   if (login.pk) {
     return (
-      <div className="flex items-center gap-3 clip-corner-lg bg-secondary/50 p-3">
+      <div className={cn("flex items-center gap-3 clip-corner-lg bg-secondary/50 p-3", className)}>
         {login.profile.picture ? (
           <img className="size-10 shrink-0 rounded-full object-cover" src={login.profile.picture} alt="" referrerPolicy="no-referrer" />
         ) : (
@@ -21,7 +32,7 @@ export function NostrLogin(props: { login: ReturnType<typeof useNostrLogin> }) {
         <div className="min-w-0 flex-1">
           <div className="truncate text-sm font-medium">
             {login.profile.name ?? "Logged in"}
-            <span className="font-normal text-muted-foreground"> · {login.method === "extension" ? "extension" : "your key"}</span>
+            {login.method && <span className="font-normal text-muted-foreground"> · {METHOD[login.method]}</span>}
           </div>
           <div className="truncate font-mono text-xs text-muted-foreground">{login.npub}</div>
         </div>
@@ -32,73 +43,12 @@ export function NostrLogin(props: { login: ReturnType<typeof useNostrLogin> }) {
     );
   }
 
-  const hasExtension = typeof window !== "undefined" && Boolean(window.nostr);
   return (
-    <div className="space-y-4 clip-corner-lg bg-card p-5">
-      <div className="flex items-center gap-3">
-        <span className="grid size-10 shrink-0 place-items-center clip-corner bg-primary/15 text-primary">
-          <LogIn className="size-5" />
-        </span>
-        <div>
-          <div className="font-mono text-base font-bold lowercase tracking-tight">log in with nostr</div>
-          <p className="text-xs text-muted-foreground">
-            New here?{" "}
-            <a href="https://armada.buzz" target="_blank" rel="noreferrer" className="font-medium text-primary hover:underline">
-              Create an account
-            </a>
-          </p>
-        </div>
-      </div>
-
-      {hasExtension && (
-        <>
-          <Button className="h-11 w-full clip-corner-lg" disabled={login.loggingIn} onClick={() => void login.connectExtension()}>
-            {login.loggingIn ? <Loader2 className="animate-spin" /> : <Puzzle />}
-            {login.loggingIn ? "Logging in…" : "Log in with extension"}
-          </Button>
-          <div className="flex items-center gap-3">
-            <span className="h-px flex-1 bg-[hsl(var(--chrome-divider))]" />
-            <span className="text-[0.7rem] uppercase tracking-widest text-muted-foreground">or</span>
-            <span className="h-px flex-1 bg-[hsl(var(--chrome-divider))]" />
-          </div>
-        </>
-      )}
-
-      <form
-        className="space-y-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          login.unlockNsec();
-        }}
-      >
-        <div className="flex gap-2">
-          <Input
-            type="password"
-            placeholder="nsec1…"
-            autoComplete="off"
-            spellCheck={false}
-            value={login.nsec}
-            onChange={(e) => {
-              login.setNsec(e.target.value);
-              if (login.loginError) login.setLoginError("");
-            }}
-            aria-invalid={login.loginError ? true : undefined}
-            className="h-11 font-mono text-xs"
-          />
-          <Button
-            type="submit"
-            variant={hasExtension ? "secondary" : "default"}
-            className="h-11 shrink-0 clip-corner-lg"
-            disabled={!login.nsec.trim() || login.loggingIn}
-          >
-            Log in
-          </Button>
-        </div>
-        {login.loginError && <p className="text-xs text-destructive">{login.loginError}</p>}
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          Your key signs here, in this tab, and is never sent to the portal or saved to disk.
-        </p>
-      </form>
-    </div>
+    <>
+      <Button className={cn("w-full", className)} onClick={() => setOpen(true)}>
+        <LogIn /> Log in
+      </Button>
+      <LoginScreen open={open} onClose={() => setOpen(false)} login={login} description={description} />
+    </>
   );
 }
