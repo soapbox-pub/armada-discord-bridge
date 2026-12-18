@@ -26,10 +26,10 @@ use bridge::markup::discord_emoji_url;
 use bridge::relays::{Hub, RelayLike};
 use bridge::router::BridgeRouter;
 use bridge::types::ChannelLink;
-use concord::community::Membership;
+use concord::community::{Membership, RootVerdict};
 use concord::control::{
     build_channel_edition, build_grant_edition, build_metadata_edition, build_registry_edition, build_role_edition, cap_relays,
-    seal_edition, with_channel_category, with_channel_position, ImagePointer,
+    seal_edition, with_channel_category, with_channel_position, FoldedControl, ImagePointer,
 };
 use concord::derive::{edition_binding, everyone_locator, grant_locator};
 use concord::edition::{Citation, EditionMeta, build_edition_rumor, marked_edition_hash};
@@ -71,7 +71,8 @@ const RESUME_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
 
 pub const IMPORT_COLUMNS: &str = "import_id::text AS import_id, owner_discord_id, discord_guild_id, discord_guild_name, status, \
-     status_detail, plan, history_progress, owner_sk_sealed, community_sealed, community_id, invite_url_sealed, link_signer_sk_sealed, updated_at, owner_staff_key_at";
+     status_detail, plan, history_progress, owner_sk_sealed, community_sealed, community_id, invite_url_sealed, link_signer_sk_sealed, updated_at, owner_staff_key_at, \
+     owner_anchored_at";
 
 #[derive(Clone, Debug)]
 pub struct ImportRow {
@@ -90,6 +91,8 @@ pub struct ImportRow {
     pub updated_at: SystemTime,
     /// When the owner's staff-key Grant landed (see `deliver_staff_key`).
     pub owner_staff_key_at: Option<SystemTime>,
+    /// When the owner's metadata edition landed, or was found (see `deliver_anchor`).
+    pub owner_anchored_at: Option<SystemTime>,
 }
 
 impl ImportRow {
@@ -101,6 +104,18 @@ impl ImportRow {
     pub fn staff_key_owed(&self) -> bool {
         let cp = &self.plan.checkpoints;
         cp.ranked && cp.owner_signed_seals.is_some() && self.owner_staff_key_at.is_none()
+    }
+
+    /// Whether the owner still owes their community its anchor: a metadata
+    /// edition of their own on the genesis Control Plane, by which a joining
+    /// client authenticates an invite's root (CORD-05 §1). Imports confirmed
+    /// before the owner signed genesis metadata (9164043) hold only the op
+    /// key's, so Vector, the Matrix bridge and Armada refuse to join them
+    /// through a link. Only once the op's metadata is up: the owner's chains
+    /// onto it.
+    pub fn anchor_owed(&self) -> bool {
+        let cp = &self.plan.checkpoints;
+        cp.owner_signed_seals.is_some() && cp.owner_metadata_hash_hex.is_none() && cp.metadata_published_at.is_some() && self.owner_anchored_at.is_none()
     }
 }
 
@@ -123,6 +138,7 @@ impl ImportRow {
             link_signer_sk_sealed: r.get("link_signer_sk_sealed"),
             updated_at: r.get("updated_at"),
             owner_staff_key_at: r.get("owner_staff_key_at"),
+            owner_anchored_at: r.get("owner_anchored_at"),
         })
     }
 }
@@ -159,6 +175,13 @@ pub struct StaffKeyBody {
     /// The staff write key, NIP-44'd by the owner's signer to the owner.
     pub control_wrap: String,
     /// The owner-signed Grant seal; absent when asking for its template.
+    pub signed: Option<SignedSeal>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchorBody {
+    /// The owner-signed metadata seal; absent when asking for its template.
     pub signed: Option<SignedSeal>,
 }
 
@@ -764,6 +787,119 @@ impl Importer {
         let meta = EditionMeta { created_at: Some(created_at), ..EditionMeta::first(owner, None) }.marked(&binding);
         let grant = MemberGrant { member: owner.to_owned(), role_ids: vec![admin], control_wrap: Some(control_wrap.to_owned()) };
         let rumor = build_grant_edition(&cid, &grant, &meta)?;
+        Ok(EventTemplate { kind: kinds::SEAL_PLAINTEXT, content: rumor.to_json(), tags: vec![], created_at: rumor.created_at })
+    }
+
+    /// This Discord user's imports whose owner still owes the anchor, as
+    /// `(import_id, community name)`, so the dashboard can say so.
+    pub async fn anchors_owed(&self, owner_discord_id: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let rows = self
+            .pool
+            .get()
+            .await?
+            .query(
+                &format!(
+                    "SELECT {IMPORT_COLUMNS} FROM imports WHERE owner_discord_id = $1 AND owner_anchored_at IS NULL
+                       AND status NOT IN ('previewed', 'awaiting_sigs') ORDER BY updated_at DESC"
+                ),
+                &[&owner_discord_id],
+            )
+            .await?;
+        let rows = rows.iter().filter_map(|r| ImportRow::from_row(r).ok());
+        Ok(rows.filter(ImportRow::anchor_owed).map(|r| (r.import_id, r.plan.community_name)).collect())
+    }
+
+    /// Step 1 of anchoring: the owner's metadata edition as a seal template to
+    /// sign, or `None` when the genesis plane already holds one, which is
+    /// recorded so the owner isn't asked again.
+    ///
+    /// The genesis plane is the one to anchor: it is what the import's own
+    /// invite link hands a joiner, and so where their client authenticates
+    /// the root. A later epoch's plane anchors by any owner-signed edition
+    /// beside its metadata (CORD-05 §1), which an import's compaction carries.
+    pub async fn anchor_template(&self, import_id: &str, owner_discord_id: &str) -> anyhow::Result<Option<EventTemplate>> {
+        let row = self.row(import_id, Some(owner_discord_id)).await?.context("no such import")?;
+        if !row.anchor_owed() {
+            bail!("this import owes no anchor");
+        }
+        let reader = self.genesis_reader(import_id).await?;
+        let folded = reader.sync_control().await?;
+        match reader.root_verdict() {
+            RootVerdict::Anchored => {
+                self.mark_anchored(import_id).await?;
+                Ok(None)
+            }
+            RootVerdict::Unread => bail!("the community's relays didn't answer; try again shortly"),
+            RootVerdict::Forged => Ok(Some(Self::owner_anchor(&reader.community(), &folded, now_ms() / 1000)?)),
+        }
+    }
+
+    /// Step 2: check the signed edition against the template it must be,
+    /// publish it to the genesis Control Plane, and record that it landed.
+    pub async fn deliver_anchor(&self, import_id: &str, owner_discord_id: &str, signed: &SignedSeal) -> anyhow::Result<()> {
+        let row = self.row(import_id, Some(owner_discord_id)).await?.context("no such import")?;
+        if !row.anchor_owed() {
+            bail!("this import owes no anchor");
+        }
+        // Step 1 stamped the template with the time it was asked for; a stamp
+        // far from now is not one it issued.
+        if signed.created_at.abs_diff(now_ms() / 1000) > 3600 {
+            bail!("the signed metadata is dated too far from now; sign it again");
+        }
+        let reader = self.genesis_reader(import_id).await?;
+        let folded = reader.sync_control().await?;
+        let community = reader.community();
+        let t = Self::owner_anchor(&community, &folded, signed.created_at)?;
+        if signed.kind != t.kind || signed.content != t.content || signed.tags != t.tags {
+            bail!("the signed metadata doesn't match the community's as it stands; sign it again");
+        }
+        if signed.pubkey != community.owner {
+            bail!("the metadata is signed by the wrong key");
+        }
+        let seal = seal_event(signed).context("the signed metadata has an invalid signature")?;
+        let control = community.control_write_stream().context("the portal does not hold this community's control key")?;
+        let relays = (self.io.relays)(community.relays.clone());
+        relays.register_auth_keys(stream_keys(&community.control_streams()));
+        let wrap = wrap_seal(&seal, &control, WrapOptions::default())?;
+        self.publish_verified(relays.as_ref(), &wrap, "the owner's metadata edition").await?;
+        self.mark_anchored(import_id).await?;
+        tracing::info!(import = %import_id, community = %community.community_id, "owner anchored the community's root");
+        Ok(())
+    }
+
+    /// The community at the genesis root this portal minted, read as the
+    /// import's own invite link reads it.
+    async fn genesis_reader(&self, import_id: &str) -> anyhow::Result<Arc<bridge::client::ConcordClient>> {
+        let (genesis, op, _) = self.load(import_id).await?;
+        let relays = (self.io.relays)(genesis.relays.clone());
+        relays.register_auth_keys(stream_keys(&genesis.control_streams()));
+        Ok(bridge::client::ConcordClient::new(genesis, relays, op))
+    }
+
+    async fn mark_anchored(&self, import_id: &str) -> anyhow::Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute("UPDATE imports SET owner_anchored_at = now() WHERE import_id = ($1::text)::uuid", &[&import_id])
+            .await?;
+        Ok(())
+    }
+
+    /// The owner's next version of the metadata head `f` holds, its content
+    /// verbatim, as a seal template: nothing a member sees changes, and the
+    /// plane gains the owner-signed metadata edition an invite's root is
+    /// authenticated by. Marked where the Roster is ranked, as every edition
+    /// there is (CORD-04 §1).
+    fn owner_anchor(community: &Membership, f: &FoldedControl, created_at: u64) -> anyhow::Result<EventTemplate> {
+        let cid = community.id();
+        let cid_hex = to_hex(&cid);
+        let unread = || anyhow::anyhow!("the community's metadata couldn't be read; try again shortly");
+        let head = f.heads.get(&cid_hex).ok_or_else(unread)?;
+        let current = f.head_editions.get(&cid_hex).ok_or_else(unread)?;
+        let binding = edition_binding(&cid);
+        let meta = EditionMeta { version: head.version + 1, prev: Some(&head.hash), created_at: Some(created_at), ..EditionMeta::first(&community.owner, None) };
+        let meta = if f.ranked { meta.marked(&binding) } else { meta };
+        let rumor = build_edition_rumor(kinds::VSK_METADATA, &cid, current.content.clone(), &meta);
         Ok(EventTemplate { kind: kinds::SEAL_PLAINTEXT, content: rumor.to_json(), tags: vec![], created_at: rumor.created_at })
     }
 }
@@ -2283,6 +2419,7 @@ mod tests {
         // (CORD-04 §3), so the pipeline publishes no Grant naming them...
         assert!(folded.roster.grants.iter().all(|g| g.member != owner_hex));
         assert!(row.staff_key_owed());
+        assert!(!row.anchor_owed(), "the owner signed its genesis metadata");
         let owed = importer.staff_keys_owed(&owner_discord).await.unwrap();
         assert_eq!(owed, [(import_id.clone(), "Lynch Park".to_owned())], "the dashboard is told");
 
@@ -2358,6 +2495,91 @@ mod tests {
         let new_plane = refounded.control_pk.clone().unwrap();
         let landed = relay.published().iter().any(|w| w.pubkey.to_hex() == new_plane);
         assert!(landed, "published on the new epoch's Control Plane");
+
+        let db = pool.get().await.unwrap();
+        db.execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild_id]).await.unwrap();
+        db.execute("DELETE FROM imports WHERE discord_guild_id = $1", &[&guild_id]).await.unwrap();
+        db.execute("DELETE FROM guild_community_secrets WHERE discord_guild_id = $1", &[&guild_id]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_owner_anchors_an_import_from_before_they_signed_its_genesis() {
+        let Some(pool) = test_pool().await else { return };
+        let guild_id = format!("8{}", std::process::id());
+        let owner_discord = format!("test-anchor-{}", std::process::id());
+        let relay = MemoryRelay::new();
+        let env = crate::env::PortalEnv::from_env(|k| match k {
+            "PORTAL_SEAL_KEY" => Some(SEAL_KEY.into()),
+            "DATABASE_URL" => Some("postgres://unused".into()),
+            "INVITE_BASE_URL" => Some("https://armada.example".into()),
+            _ => None,
+        })
+        .unwrap();
+        let wire = relay.clone();
+        let io = ImporterIo {
+            relays: Arc::new(move |_| Arc::new(wire.clone()) as Arc<dyn RelayLike>),
+            history: Arc::new(|_, _| Box::pin(async { Ok(Some(vec![])) })),
+            vet_relays: Arc::new(|_| Box::pin(async { Ok(()) })),
+            publish_retry: Duration::from_millis(5),
+            blobs: Arc::new(NoBlobs),
+        };
+        let importer = Importer::new(pool.clone(), env, Arc::new(FakeHost { pool: pool.clone() }), io);
+        let plan = build_import_plan(&snapshot(&guild_id, &guild_id));
+        let import_id: String = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "INSERT INTO imports (owner_discord_id, discord_guild_id, plan) VALUES ($1, $2, $3) RETURNING import_id::text",
+                &[&owner_discord, &guild_id, &plan_json(&plan)],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let owner = Keys::generate();
+        let body = PrepareBody { owner_npub: Some(owner.public_key().to_bech32().unwrap()), relays: Some(vec!["wss://relay.test".into()]), channels: None };
+        let (_, templates) = importer.prepare(&import_id, &owner_discord, body).await.unwrap();
+        // Prepared as before the owner signed genesis metadata: only the op's is published.
+        pool.get()
+            .await
+            .unwrap()
+            .execute("UPDATE imports SET plan = jsonb_set(plan, '{checkpoints,ownerMetadataHashHex}', 'null') WHERE import_id = ($1::text)::uuid", &[&import_id])
+            .await
+            .unwrap();
+        let signed = ConfirmBody { signed_events: Some(templates.iter().map(|t| sign(&t.template, &owner)).collect()) };
+        importer.confirm(&import_id, &owner_discord, signed).await.unwrap();
+        for _ in 0..200 {
+            let (row, _) = importer.get(&import_id, &owner_discord).await.unwrap().unwrap();
+            if row.status == "done" || row.status == "failed" {
+                assert_eq!(row.status, "done", "{:?}", row.status_detail);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (row, invite) = importer.get(&import_id, &owner_discord).await.unwrap().unwrap();
+        assert!(row.anchor_owed());
+        assert_eq!(importer.anchors_owed(&owner_discord).await.unwrap(), [(import_id.clone(), "Lynch Park".to_owned())], "the dashboard is told");
+
+        // A joiner's client refuses the import's own invite (CORD-05 §1).
+        let joined = bridge::client::resolve_invite(&invite.unwrap(), &relay).await.unwrap();
+        let member = ConcordClient::new(joined.membership.clone(), Arc::new(relay.clone()), Keys::generate());
+        let before = member.sync_control().await.unwrap();
+        assert_eq!(member.root_verdict(), RootVerdict::Forged);
+
+        let template = importer.anchor_template(&import_id, &owner_discord).await.unwrap().expect("the owner's edition to sign");
+        assert!(importer.deliver_anchor(&import_id, &owner_discord, &sign(&template, &Keys::generate())).await.is_err(), "signed by anyone else, it is refused");
+        importer.deliver_anchor(&import_id, &owner_discord, &sign(&template, &owner)).await.unwrap();
+        let (row, _) = importer.get(&import_id, &owner_discord).await.unwrap().unwrap();
+        assert!(!row.anchor_owed());
+        assert!(importer.anchors_owed(&owner_discord).await.unwrap().is_empty());
+
+        // Now it authenticates, on the owner's next version of the metadata, unchanged.
+        let after = member.sync_control().await.unwrap();
+        assert_eq!(member.root_verdict(), RootVerdict::Anchored);
+        let cid_hex = joined.membership.community_id.clone();
+        let (was, head) = (&before.head_editions[&cid_hex], &after.head_editions[&cid_hex]);
+        assert_eq!((head.author.as_str(), head.version), (owner.public_key().to_hex().as_str(), was.version + 1));
+        assert_eq!(head.content, was.content, "nothing a member sees changes");
 
         let db = pool.get().await.unwrap();
         db.execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild_id]).await.unwrap();

@@ -87,6 +87,8 @@ export interface ImportStatus {
   inviteUrl?: string;
   /** The owner still needs to sign themselves the staff write key (lib/staffKey.ts). */
   staffKeyOwed?: boolean;
+  /** The owner still needs to sign the community's details, so its invites verify (lib/anchor.ts). */
+  anchorOwed?: boolean;
 }
 
 export type BridgeStatus = "draft" | "pending_confirm" | "active" | "paused" | "severed" | (string & {});

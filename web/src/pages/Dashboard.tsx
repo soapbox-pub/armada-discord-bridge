@@ -1,4 +1,4 @@
-import { ArrowLeftRight, ChevronRight, History, KeyRound, MoreHorizontal, Plus, Settings2 } from "lucide-react";
+import { ArrowLeftRight, ChevronRight, History, KeyRound, MoreHorizontal, Plus, Settings2, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
@@ -80,6 +80,7 @@ export function Dashboard() {
       )}
 
       <StaffKeysOwed />
+      <AnchorsOwed />
 
       {communities === null && !error && <DashboardSkeleton />}
 
@@ -113,6 +114,38 @@ function StaffKeysOwed() {
             </span>
             <Button asChild size="sm" className="clip-corner">
               <Link to={`/imports/${o.importId}`}>Sign for it</Link>
+            </Button>
+          </AlertDescription>
+        </Alert>
+      ))}
+    </>
+  );
+}
+
+/**
+ * Imported communities whose owner never signed their details, each linking
+ * to the page that asks for it: until they do, apps that verify an invite
+ * against its owner let nobody join through one.
+ */
+function AnchorsOwed() {
+  const [owed, setOwed] = useState<Array<{ importId: string; communityName: string }>>([]);
+  useEffect(() => {
+    api<{ imports: Array<{ importId: string; communityName: string }> }>("/api/imports/anchors-owed")
+      .then((r) => setOwed(r.imports))
+      .catch(() => undefined);
+  }, []);
+  return (
+    <>
+      {owed.map((o) => (
+        <Alert key={o.importId}>
+          <ShieldCheck />
+          <AlertDescription className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <span className="flex-1">
+              Apps that verify invites, Vector among them, won't let anyone join{" "}
+              <span className="font-medium text-foreground">{o.communityName}</span> until you sign its details.
+            </span>
+            <Button asChild size="sm" className="clip-corner">
+              <Link to={`/imports/${o.importId}`}>Sign them</Link>
             </Button>
           </AlertDescription>
         </Alert>

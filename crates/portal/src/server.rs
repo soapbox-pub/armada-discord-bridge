@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::auth::{SessionData, SessionGuild, SessionUser, Sessions, require_session};
 use crate::discord_rest::{CannotCreateChannels, DiscordRest, OAuthGuild, bot_install_url, bot_install_url_create, can_manage, discord_channel_name, oauth_url};
 use crate::env::PortalEnv;
-use crate::importer::{ConfirmBody, Importer, PrepareBody, Preview, StaffKeyBody};
+use crate::importer::{AnchorBody, ConfirmBody, Importer, PrepareBody, Preview, StaffKeyBody};
 use crate::manager::{BRIDGE_COLUMNS, BridgeManager, BridgeRow};
 use crate::security::{OriginPolicy, api_cors, origin_guard, security_headers};
 use crate::seal::{seal, unseal};
@@ -515,9 +515,34 @@ async fn import_get(State(st): State<AppState>, headers: HeaderMap, Path(id): Pa
     Ok(Json(json!({
         "importId": row.import_id, "status": row.status, "statusDetail": row.status_detail,
         "plan": row.plan, "communityId": row.community_id, "inviteUrl": invite_url,
-        "staffKeyOwed": row.staff_key_owed(),
+        "staffKeyOwed": row.staff_key_owed(), "anchorOwed": row.anchor_owed(),
     }))
     .into_response())
+}
+
+/// The session's imports whose owner still owes the anchor (`ImportRow::anchor_owed`).
+async fn import_anchors_owed(State(st): State<AppState>, headers: HeaderMap) -> Res {
+    let session = session_or_401!(st, headers);
+    let owed = st.importer.anchors_owed(&session.user.id).await?;
+    let owed: Vec<Value> = owed.into_iter().map(|(id, name)| json!({ "importId": id, "communityName": name })).collect();
+    Ok(Json(json!({ "imports": owed })).into_response())
+}
+
+/// Without `signed`, the owner's metadata edition to sign, or `anchored` when
+/// the plane already holds one; with it, publish it (`Importer::deliver_anchor`).
+async fn import_anchor(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<AnchorBody>) -> Res {
+    let importer = st.importer.clone();
+    import_action(&st, &headers, &id, async |owner| match &body.signed {
+        None => Ok(match importer.anchor_template(&id, owner).await? {
+            Some(template) => json!({ "template": template }),
+            None => json!({ "anchored": true }),
+        }),
+        Some(signed) => {
+            importer.deliver_anchor(&id, owner, signed).await?;
+            Ok(json!({ "anchored": true }))
+        }
+    })
+    .await
 }
 
 /// The session's imports still owed the owner's staff key.
@@ -1241,11 +1266,13 @@ pub fn app(st: AppState, web_dir: &str) -> anyhow::Result<Router> {
         .route("/guilds/{id}/channels", get(guild_channels))
         .route("/imports", post(import_create))
         .route("/imports/staff-keys-owed", get(import_staff_keys_owed))
+        .route("/imports/anchors-owed", get(import_anchors_owed))
         .route("/imports/{id}", get(import_get))
         .route("/imports/{id}/prepare", post(import_prepare))
         .route("/imports/{id}/confirm", post(import_confirm))
         .route("/imports/{id}/retry", post(import_retry))
         .route("/imports/{id}/staff-key", get(import_staff_key_offer).post(import_staff_key))
+        .route("/imports/{id}/anchor", post(import_anchor))
         .route("/imports/{id}/rerun-history", post(import_rerun_history))
         .route("/communities/{community_id}/rerun-history", post(community_rerun_history))
         .route("/bridges", post(bridge_create).get(bridges_list))

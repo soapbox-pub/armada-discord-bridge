@@ -35,6 +35,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("migrations/019_bridge_groups_and_history.sql", include_str!("../db/migrations/019_bridge_groups_and_history.sql")),
     ("migrations/020_import_owner_staff_key.sql", include_str!("../db/migrations/020_import_owner_staff_key.sql")),
     ("migrations/021_bridged_role.sql", include_str!("../db/migrations/021_bridged_role.sql")),
+    ("migrations/022_import_owner_anchor.sql", include_str!("../db/migrations/022_import_owner_anchor.sql")),
 ];
 
 pub fn connect(database_url: &str, max_size: usize) -> anyhow::Result<Pool> {
