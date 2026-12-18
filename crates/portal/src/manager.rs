@@ -27,7 +27,7 @@ use bridge::transform::parse_bot_command;
 use bridge::types::{ChannelLink, DiscordInboundMessage, DiscordMessageDelete, DiscordReaction};
 use concord::community::{ChannelView, Membership, RootVerdict};
 use concord::guestbook::MemberState;
-use concord::invite::{invite_delivery_relays, parse_invite_link, stock_relays};
+use concord::invite::{InviteError, invite_delivery_relays, parse_invite_link, stock_relays};
 use concord::roles::perm;
 use deadpool_postgres::Pool;
 use nostr::prelude::{Keys, SecretKey};
@@ -49,7 +49,7 @@ mod history_jobs;
 /// compared as `($1::text)::uuid`, so no uuid type crosses the driver.
 pub const BRIDGE_COLUMNS: &str = "bridge_id::text AS bridge_id, owner_discord_id, status, status_detail, invite_url_sealed, \
      master_secret_sealed, primary_sk_sealed, primary_pk, community_id, community_name, discord_guild_id, \
-     discord_channel_id, concord_channel_id, confirm_code, options, link_group::text AS link_group, history";
+     discord_channel_id, concord_channel_id, confirm_code, options, link_group::text AS link_group, history, membership_sealed";
 
 #[derive(Clone, Debug, Default)]
 pub struct BridgeRow {
@@ -72,6 +72,9 @@ pub struct BridgeRow {
     pub link_group: Option<String>,
     /// History requested for this bridge, and its progress (migration 019).
     pub history: Value,
+    /// The community keys it last started with, sealed (migration 023): what it starts
+    /// from when its invite link can no longer be read.
+    pub membership_sealed: Option<Vec<u8>>,
 }
 
 impl BridgeRow {
@@ -94,6 +97,7 @@ impl BridgeRow {
             options: r.get("options"),
             link_group: r.get("link_group"),
             history: r.get("history"),
+            membership_sealed: r.get("membership_sealed"),
         }
     }
 }
@@ -854,8 +858,21 @@ impl BridgeManager {
         };
         let invite_url = unseal(&self.env.seal_key_hex, invite_sealed)?;
         let bootstrap = stage("vetting bootstrap relays", STAGE_DNS, self.bootstrap_relays(&self.bootstrap, &invite_url)).await?;
-        let joined = stage("resolving the invite", STAGE_RELAY, resolve_invite(&invite_url, &bootstrap)).await?;
-        let membership = joined.membership;
+        // A member stays one when the link it joined through is revoked, expires or
+        // is gone (CORD-05 §2): it starts from the keys that link last gave it.
+        let membership = match stage("resolving the invite", STAGE_RELAY, resolve_invite(&invite_url, &bootstrap)).await {
+            Ok(joined) => {
+                self.keep_membership(row, &joined.membership).await;
+                joined.membership
+            }
+            Err(error) => match (error.downcast_ref::<InviteError>(), self.kept_membership(row)) {
+                (Some(why), Some(kept)) => {
+                    tracing::warn!(bridge = %row.bridge_id, %why, "its invite link can't be read; starting from the community keys it last gave");
+                    kept
+                }
+                _ => return Err(error),
+            },
+        };
 
         let primary = Keys::new(SecretKey::from_hex(&unseal(&self.env.seal_key_hex, primary_sealed)?)?);
         // The Control Plane is folded once per community, before any key is
@@ -1667,6 +1684,33 @@ impl BridgeManager {
 
     /// Pause a bridge a moderator kicked, marked as such so its operator's
     /// resume has it join again, as it was (pending or active).
+    /// Keep the community keys `row` started with, sealed, when they changed: what a
+    /// later start falls back on (see `start_inner`). Best-effort, like the start marker.
+    async fn keep_membership(&self, row: &BridgeRow, membership: &Membership) {
+        let Ok(json) = serde_json::to_string(membership) else { return };
+        if row.membership_sealed.as_deref().and_then(|s| unseal(&self.env.seal_key_hex, s).ok()).as_deref() == Some(json.as_str()) {
+            return;
+        }
+        let kept = async {
+            let sealed = seal(&self.env.seal_key_hex, &json)?;
+            self.pool
+                .get()
+                .await?
+                .execute("UPDATE bridges SET membership_sealed = $2 WHERE bridge_id = ($1::text)::uuid", &[&row.bridge_id, &sealed])
+                .await?;
+            anyhow::Ok(())
+        };
+        if let Err(error) = kept.await {
+            tracing::warn!(bridge = %row.bridge_id, error = %format!("{error:#}"), "could not keep the community keys a start used");
+        }
+    }
+
+    /// The community keys `row` last started with, if any were kept.
+    fn kept_membership(&self, row: &BridgeRow) -> Option<Membership> {
+        let json = unseal(&self.env.seal_key_hex, row.membership_sealed.as_deref()?).ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
     pub async fn pause_kicked(&self, bridge_id: &str) -> anyhow::Result<()> {
         let live = lock(&self.running).get(bridge_id).map(|rb| rb.status());
         let was = match live {
@@ -2088,6 +2132,34 @@ mod tests {
         mgr.stop(&by_hand, "paused", None).await.unwrap();
         mgr.resume(&by_hand).await.unwrap();
         assert!(status_of(&pool, &by_hand).await.1.get(REJOIN).is_none());
+
+        pool.get().await.unwrap().execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bridge_keeps_the_community_keys_it_started_with_for_a_link_that_is_gone() {
+        let Some(pool) = test_pool().await else { return };
+        let mgr = BridgeManager::new(pool.clone(), env());
+        // A guild of its own: the other tests' run beside it and clear theirs.
+        let guild = format!("6{}", std::process::id());
+        let id = insert_bridge(&pool, &guild, &format!("{guild}1"), "active").await;
+        let row = bridge_by_id(&pool, &id).await.unwrap().unwrap();
+        assert!(mgr.kept_membership(&row).is_none(), "nothing kept before a start");
+
+        let membership = Membership::mint("Zarya", &"aa".repeat(32), vec!["wss://relay.test".into()], 0);
+        mgr.keep_membership(&row, &membership).await;
+        let row = bridge_by_id(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(mgr.kept_membership(&row), Some(membership.clone()));
+        let sealed = row.membership_sealed.clone().unwrap();
+        assert!(!String::from_utf8_lossy(&sealed).contains(&membership.root), "sealed, never in the clear");
+
+        // The same keys again write nothing; new ones replace them.
+        mgr.keep_membership(&row, &membership).await;
+        let row = bridge_by_id(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(row.membership_sealed.as_deref(), Some(&sealed[..]));
+        let rotated = Membership::mint("Zarya", &"aa".repeat(32), vec![], 0);
+        mgr.keep_membership(&row, &rotated).await;
+        assert_eq!(mgr.kept_membership(&bridge_by_id(&pool, &id).await.unwrap().unwrap()), Some(rotated));
 
         pool.get().await.unwrap().execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
     }
