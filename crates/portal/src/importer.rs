@@ -48,8 +48,8 @@ use sha2::{Digest, Sha256};
 use crate::discord_rest::{DiscordRest, RestMessage, bot_install_url};
 use crate::history::{Copied, copy_discord_message, newest_messages};
 use crate::import_plan::{
-    ALL_MAPPED, ChannelKind, EventTemplate, HISTORY_MESSAGE_CAP, ImportPlan, OwnerSignPurpose, OwnerSignTemplate, PlannedChannel, PlannedOverwrite,
-    PlannedTarget, SignedSeal, build_import_plan,
+    ALL_MAPPED, ChannelKind, EventTemplate, HISTORY_MESSAGE_CAP, ImportPlan, OwnerSignPurpose, OwnerSignTemplate, PlannedChannel, PlannedEmoji,
+    PlannedOverwrite, PlannedTarget, PrivatePackTemplate, SignedSeal, build_import_plan,
 };
 use crate::manager::{BRIDGE_COLUMNS, BridgeManager, BridgeRow};
 use crate::relay_guard::assert_public_relays;
@@ -167,6 +167,60 @@ pub struct PrepareBody {
 pub struct ConfirmBody {
     /// The owner-signed seals, in the same order as the prepared templates.
     pub signed_events: Option<Vec<SignedSeal>>,
+    /// The guild's emoji packs, encrypted to the owner and signed; omitted by a
+    /// signer that can't encrypt and by clients from before they were private.
+    pub emoji_packs: Option<Vec<SignedSeal>>,
+}
+
+/// What the owner's browser signs to launch an import.
+#[derive(Debug)]
+pub struct Prepared {
+    pub owner: String,
+    pub templates: Vec<OwnerSignTemplate>,
+    pub emoji_packs: Vec<PrivatePackTemplate>,
+}
+
+/// Emoji per private pack. Discord's own cap per kind, still or animated, and
+/// under a relay's 64 KiB event limit once NIP-44 has padded and base64'd it.
+const EMOJI_PER_PACK: usize = 250;
+
+/// The guild's custom emoji as the owner's private packs (armada's
+/// `privatePackIdentifier`, `emojiPackName`): one pack, or still and animated
+/// apart past [`EMOJI_PER_PACK`]. Each `d` is random, as it is all that shows.
+fn private_emoji_packs(plan: &ImportPlan, created_at: u64) -> Vec<PrivatePackTemplate> {
+    let name = &plan.community_name;
+    let groups: Vec<(String, Vec<&PlannedEmoji>)> = if plan.emojis.len() <= EMOJI_PER_PACK {
+        vec![(format!("{name} emoji"), plan.emojis.iter().collect())]
+    } else {
+        let (animated, still): (Vec<&PlannedEmoji>, Vec<&PlannedEmoji>) = plan.emojis.iter().partition(|e| e.animated);
+        vec![(format!("{name} emoji"), still), (format!("{name} animated emoji"), animated)]
+    };
+    let mut packs = Vec::new();
+    for (title, emojis) in groups {
+        let chunks: Vec<&[&PlannedEmoji]> = emojis.chunks(EMOJI_PER_PACK).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let title = if chunks.len() > 1 { format!("{title} ({})", i + 1) } else { title.clone() };
+            let mut private_tags = vec![vec!["title".to_owned(), title.clone()], vec!["name".to_owned(), title]];
+            if let Some(icon) = &plan.guild.icon_url {
+                private_tags.push(vec!["image".to_owned(), icon.clone()]);
+                private_tags.push(vec!["picture".to_owned(), icon.clone()]);
+            }
+            private_tags.extend(chunk.iter().map(|e| vec!["emoji".to_owned(), e.name.clone(), discord_emoji_url(&e.id, e.animated)]));
+            let identifier = format!("pack-{}", hex::encode(&random32()[..6]));
+            packs.push(PrivatePackTemplate {
+                template: EventTemplate { kind: 30030, content: String::new(), tags: vec![vec!["d".to_owned(), identifier]], created_at },
+                private_tags,
+            });
+        }
+    }
+    packs
+}
+
+/// A NIP-44 v2 payload, which is all the portal can check of a pack's content:
+/// the plaintext is the owner's to read.
+fn is_nip44_payload(content: &str) -> bool {
+    content.len() >= 132
+        && base64::Engine::decode(&base64::engine::general_purpose::STANDARD, content).is_ok_and(|bytes| bytes.first() == Some(&2))
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -422,7 +476,7 @@ impl Importer {
 
     /// Apply the user's selections, mint the community under THEIR key, and
     /// return the seal templates the owner must sign in the browser.
-    pub async fn prepare(&self, import_id: &str, owner_discord_id: &str, body: PrepareBody) -> anyhow::Result<(String, Vec<OwnerSignTemplate>)> {
+    pub async fn prepare(&self, import_id: &str, owner_discord_id: &str, body: PrepareBody) -> anyhow::Result<Prepared> {
         let row = self.row(import_id, Some(owner_discord_id)).await?.context("no such import")?;
         if row.status != "previewed" && row.status != "awaiting_sigs" {
             bail!("import is {}, not previewed", row.status);
@@ -584,6 +638,8 @@ impl Importer {
                 },
             },
         ];
+        // The guild's emoji go to the owner privately, never into a public pack.
+        let emoji_packs = if plan.emojis.is_empty() { Vec::new() } else { private_emoji_packs(&plan, now) };
         plan.checkpoints.ranked = true;
         let cp = &mut plan.checkpoints;
         cp.community_id_hex = Some(community.community_id.clone());
@@ -594,6 +650,8 @@ impl Importer {
         cp.grant_hash_hex = Some(to_hex(&grant_hash));
         cp.owner_metadata_hash_hex = Some(to_hex(&metadata_hash));
         cp.owner_templates = Some(templates.clone());
+        cp.owner_emoji_pack_templates = (!emoji_packs.is_empty()).then(|| emoji_packs.iter().map(|p| p.template.clone()).collect());
+        cp.owner_emoji_packs = None;
 
         let secrets = CommunitySecrets {
             owner_salt: community.owner_salt.clone(),
@@ -622,7 +680,7 @@ impl Importer {
                 ],
             )
             .await?;
-        Ok((owner, templates))
+        Ok(Prepared { owner, templates, emoji_packs })
     }
 
     /// Verify the owner's signatures against the prepared templates and launch.
@@ -650,7 +708,29 @@ impl Importer {
                 bail!("signed event {i} has an invalid signature");
             }
         }
+        let packs = body.emoji_packs.unwrap_or_default();
+        let prepared = plan.checkpoints.owner_emoji_pack_templates.clone().unwrap_or_default();
+        for (i, pack) in packs.iter().enumerate() {
+            let Some(t) = prepared.iter().find(|t| t.tags == pack.tags) else {
+                bail!("emoji pack {i} was not prepared for this import");
+            };
+            if pack.kind != t.kind || pack.created_at != t.created_at || packs[..i].iter().any(|p| p.tags == pack.tags) {
+                bail!("emoji pack {i} does not match the prepared pack");
+            }
+            if pack.pubkey != owner {
+                bail!("emoji pack {i} is signed by the wrong key");
+            }
+            // Its tags must be encrypted: published in the clear they would be
+            // the public pack this replaces.
+            if !is_nip44_payload(&pack.content) {
+                bail!("emoji pack {i} is not encrypted");
+            }
+            if seal_event(pack).is_none() {
+                bail!("emoji pack {i} has an invalid signature");
+            }
+        }
         plan.checkpoints.owner_signed_seals = Some(signed);
+        plan.checkpoints.owner_emoji_packs = (!packs.is_empty()).then_some(packs);
         self.pool
             .get()
             .await?
@@ -1208,11 +1288,6 @@ impl Importer {
             if let Some(banner) = &plan.checkpoints.banner_pointer {
                 metadata["banner"] = serde_json::to_value(banner)?;
             }
-            // A forward-compatible breadcrumb to the guild emoji pack under a
-            // namespace we own; nothing in Armada reads it yet.
-            if !plan.emojis.is_empty() {
-                metadata["custom"] = json!({ DISCORD_IMPORT_METADATA_KEY: { "emojiPack": format!("30030:{op_pk}:discord-import") } });
-            }
             let edition = seal_edition(&build_metadata_edition(&cid, &metadata, &op_v1)?, &control, op)?;
             self.publish_verified(relays, &edition, "community metadata edition").await?;
             plan.checkpoints.metadata_published_at = Some(now_ms());
@@ -1341,10 +1416,10 @@ impl Importer {
         let edition = |vsk: &str, eid: &[u8; 32], content: String| seal_edition(&build_edition_rumor(vsk, eid, content, &op_v1), &control, op);
 
         if plan.checkpoints.metadata_published_at.is_none() {
-            let metadata = self.metadata_json(community, &op_pk, plan)?;
+            let metadata = self.metadata_json(community, plan)?;
             let genesis = plan.checkpoints.owner_metadata_hash_hex.as_deref().and_then(hex32);
             // On top of the owner's genesis edition when there is one, and only
-            // when it adds something (an icon, a banner, the emoji pack).
+            // when it adds something (an icon, a banner).
             if genesis.is_none() || metadata != Self::genesis_metadata(community, plan) {
                 let meta = match &genesis {
                     Some(prev) => EditionMeta { version: 2, prev: Some(prev), ..op_v1 },
@@ -1602,7 +1677,7 @@ impl Importer {
         metadata
     }
 
-    fn metadata_json(&self, community: &Membership, op_pk: &str, plan: &ImportPlan) -> anyhow::Result<Value> {
+    fn metadata_json(&self, community: &Membership, plan: &ImportPlan) -> anyhow::Result<Value> {
         let mut metadata = Self::genesis_metadata(community, plan);
         if let Some(icon) = &plan.checkpoints.icon_pointer {
             metadata["icon"] = serde_json::to_value(icon)?;
@@ -1610,30 +1685,30 @@ impl Importer {
         if let Some(banner) = &plan.checkpoints.banner_pointer {
             metadata["banner"] = serde_json::to_value(banner)?;
         }
-        // A forward-compatible breadcrumb to the guild emoji pack under a
-        // namespace we own; nothing in Armada reads it yet.
-        if !plan.emojis.is_empty() {
-            metadata["custom"] = json!({ DISCORD_IMPORT_METADATA_KEY: { "emojiPack": format!("30030:{op_pk}:discord-import") } });
-        }
         Ok(metadata)
     }
 
-    /// What both Rosters' imports end with: the guild emoji pack, the op key's
-    /// join and profile, and the public invite bundle, read back before it is
-    /// checkpointed because wiring resolves it from the relays.
+    /// What both Rosters' imports end with: the owner's private emoji packs, the
+    /// op key's join and profile, and the public invite bundle, read back before
+    /// it is checkpointed because wiring resolves it from the relays.
     async fn publish_tail(&self, import_id: &str, community: &Membership, op: &Keys, plan: &mut ImportPlan, relays: &dyn RelayLike) -> anyhow::Result<()> {
         let guestbook = community.current_guestbook_stream();
         let op_pk = op.public_key().to_hex();
-        // Guild custom emoji: one kind-30030 NIP-30 pack members can add to
-        // their palette, on stable CDN URLs so bridged reactions round-trip
-        // back to the native Discord emoji.
-        if !plan.emojis.is_empty() && plan.checkpoints.emoji_pack_published_at.is_none() {
-            let mut tags = vec![Tag::parse(["d", "discord-import"])?, Tag::parse(["title".to_string(), format!("{} emoji", plan.community_name)])?];
-            for e in &plan.emojis {
-                tags.push(Tag::parse(["emoji".to_string(), e.name.clone(), discord_emoji_url(&e.id, e.animated)])?);
+        // The guild's custom emoji, as the owner's private packs: only a random
+        // `d` is in the open, so nothing public names the server or its emoji.
+        // Their CDN URLs are stable, so a reaction from the owner's palette
+        // round-trips to the native Discord emoji.
+        if plan.checkpoints.emoji_pack_published_at.is_none()
+            && let Some(packs) = plan.checkpoints.owner_emoji_packs.clone().filter(|p| !p.is_empty())
+        {
+            let mut address = None;
+            for pack in &packs {
+                let event = seal_event(pack).context("an emoji pack's signature no longer verifies")?;
+                relays.publish(&event).await?;
+                let d = pack.tags.first().and_then(|t| t.get(1)).context("an emoji pack lost its d tag")?;
+                address.get_or_insert_with(|| format!("30030:{}:{d}", pack.pubkey));
             }
-            relays.publish(&EventBuilder::new(Kind::Custom(30030), "").tags(tags).finalize(op)?).await?;
-            plan.checkpoints.emoji_pack_address = Some(format!("30030:{op_pk}:discord-import"));
+            plan.checkpoints.emoji_pack_address = address;
             plan.checkpoints.emoji_pack_published_at = Some(now_ms());
             self.save_plan(import_id, plan).await?;
         }
@@ -2268,14 +2343,29 @@ mod tests {
             relays: Some(vec!["wss://relay.test".into()]),
             channels: Some(vec![ChannelToggle { discord_id: format!("{p}22"), bridge: Some(true), ..Default::default() }]),
         };
-        let (owner_hex, templates) = importer.prepare(&import_id, &owner_discord, body).await.unwrap();
-        assert_eq!(owner_hex, owner.public_key().to_hex());
+        let prepared = importer.prepare(&import_id, &owner_discord, body).await.unwrap();
+        assert_eq!(prepared.owner, owner.public_key().to_hex());
+        let templates = prepared.templates;
 
         // A signature from anyone but the owner is refused.
-        let forged = ConfirmBody { signed_events: Some(templates.iter().map(|t| sign(&t.template, &Keys::generate())).collect()) };
+        let forged = ConfirmBody { signed_events: Some(templates.iter().map(|t| sign(&t.template, &Keys::generate())).collect()), ..Default::default() };
         assert!(importer.confirm(&import_id, &owner_discord, forged).await.is_err());
 
-        let signed = ConfirmBody { signed_events: Some(templates.iter().map(|t| sign(&t.template, &owner)).collect()) };
+        // The guild's emoji, as the owner's browser saves them: its signer
+        // encrypts each pack's tags to the owner (NIP-44) and signs the set.
+        assert_eq!(prepared.emoji_packs.len(), 1);
+        let pack = &prepared.emoji_packs[0];
+        assert_eq!(pack.template.tags.len(), 1, "only the d is in the open");
+        assert!(pack.template.tags[0][1].starts_with("pack-"), "a random d, as armada's private packs have");
+        let to_self = concord::derive::conversation_key(owner.secret_key(), &owner.public_key());
+        let encrypted = EventTemplate { content: concord::nip44::encrypt_str(&to_self, &serde_json::to_string(&pack.private_tags).unwrap()).unwrap(), ..pack.template.clone() };
+        let signed_events = Some(templates.iter().map(|t| sign(&t.template, &owner)).collect::<Vec<_>>());
+        // A pack in the clear is refused: published, it would be the public one.
+        let in_clear = EventTemplate { content: serde_json::to_string(&pack.private_tags).unwrap(), ..pack.template.clone() };
+        let leaky = ConfirmBody { signed_events: signed_events.clone(), emoji_packs: Some(vec![sign(&in_clear, &owner)]) };
+        assert!(importer.confirm(&import_id, &owner_discord, leaky).await.is_err());
+
+        let signed = ConfirmBody { signed_events, emoji_packs: Some(vec![sign(&encrypted, &owner)]) };
         importer.confirm(&import_id, &owner_discord, signed).await.unwrap();
         let mut status = String::new();
         for _ in 0..200 {
@@ -2313,7 +2403,19 @@ mod tests {
         assert!(importer.minted_root(&cid_hex, &joined.membership.root).await.unwrap());
         assert!(!importer.minted_root(&cid_hex, &to_hex(&random32())).await.unwrap());
         let head = &folded.head_editions[&cid_hex];
-        assert_eq!((head.version, head.author.as_str()), (2, cp.op_pk_hex.as_deref().unwrap()), "the op's edition, adding the emoji pack, chains onto the owner's");
+        assert_eq!((head.version, head.author.as_str()), (1, owner.public_key().to_hex().as_str()), "with no icon to add, the op adds no edition to the owner's");
+        // The emoji went to the owner as a private pack and nowhere else: only
+        // its random d is in the open, and the owner's key opens the rest.
+        let published = relay.published();
+        let packs: Vec<&Event> = published.iter().filter(|e| e.kind == Kind::Custom(30030)).collect();
+        assert_eq!(packs.len(), 1, "one pack, and no public one from the op");
+        assert_eq!(packs[0].pubkey, owner.public_key());
+        assert_eq!(packs[0].tags.len(), 1);
+        let d = packs[0].tags.identifier().unwrap().to_owned();
+        assert_eq!(cp.emoji_pack_address.as_deref(), Some(format!("30030:{}:{d}", owner.public_key().to_hex()).as_str()));
+        let tags: Vec<Vec<String>> = serde_json::from_str(&concord::nip44::decrypt_str(&to_self, &packs[0].content).unwrap()).unwrap();
+        assert!(tags.contains(&vec!["title".to_owned(), "Lynch Park emoji".to_owned()]));
+        assert!(tags.contains(&vec!["emoji".to_owned(), "blob".to_owned(), "https://cdn.discordapp.com/emojis/77.png".to_owned()]));
         // The op's Grant carries the staff write key, owner↔op pairwise, as
         // CORD-04 §3 requires of a staff-making Grant.
         let op_pk = cp.op_pk_hex.clone().unwrap();
@@ -2539,7 +2641,7 @@ mod tests {
             .get(0);
         let owner = Keys::generate();
         let body = PrepareBody { owner_npub: Some(owner.public_key().to_bech32().unwrap()), relays: Some(vec!["wss://relay.test".into()]), channels: None };
-        let (_, templates) = importer.prepare(&import_id, &owner_discord, body).await.unwrap();
+        let templates = importer.prepare(&import_id, &owner_discord, body).await.unwrap().templates;
         // Prepared as before the owner signed genesis metadata: only the op's is published.
         pool.get()
             .await
@@ -2547,7 +2649,7 @@ mod tests {
             .execute("UPDATE imports SET plan = jsonb_set(plan, '{checkpoints,ownerMetadataHashHex}', 'null') WHERE import_id = ($1::text)::uuid", &[&import_id])
             .await
             .unwrap();
-        let signed = ConfirmBody { signed_events: Some(templates.iter().map(|t| sign(&t.template, &owner)).collect()) };
+        let signed = ConfirmBody { signed_events: Some(templates.iter().map(|t| sign(&t.template, &owner)).collect()), ..Default::default() };
         importer.confirm(&import_id, &owner_discord, signed).await.unwrap();
         for _ in 0..200 {
             let (row, _) = importer.get(&import_id, &owner_discord).await.unwrap().unwrap();

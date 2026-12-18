@@ -78,6 +78,16 @@ export interface OwnerSignTemplate {
   template: { kind: number; content: string; tags: string[][]; created_at: number };
 }
 
+/**
+ * One of the server's emoji packs, saved privately as Armada saves its own: the
+ * owner's signer NIP-44s `privateTags` to the owner into `content`, then signs
+ * `template`, whose only open tag is a random `d`.
+ */
+export interface PrivatePackTemplate {
+  template: { kind: number; content: string; tags: string[][]; created_at: number };
+  privateTags: string[][];
+}
+
 export interface ImportStatus {
   importId: string;
   status: "previewed" | "awaiting_sigs" | "minting" | "publishing" | "wiring" | "history" | "done" | "failed";

@@ -141,7 +141,7 @@ export function ImportProgress() {
       plural(published, "channel"),
       wired > 0 ? `${wired} live ${wired === 1 ? "bridge" : "bridges"}` : null,
       historyCount > 0 ? `${historyCount.toLocaleString()} history messages` : null,
-      plan.emojis.length > 0 ? plural(plan.emojis.length, "custom emoji", "custom emoji") : null,
+      plan.emojis.length > 0 && plan.checkpoints?.emojiPackAddress ? plural(plan.emojis.length, "custom emoji", "custom emoji") : null,
     ].filter(Boolean);
     return (
       <WizardShell index={0} total={0} stepKey="done" onClose={close}>

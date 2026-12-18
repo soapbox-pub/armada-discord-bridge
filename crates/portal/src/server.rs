@@ -512,10 +512,15 @@ async fn import_get(State(st): State<AppState>, headers: HeaderMap, Path(id): Pa
     let Some((row, invite_url)) = st.importer.get(&id, &session.user.id).await.ok().flatten() else {
         return Ok(err(StatusCode::NOT_FOUND, "not found"));
     };
+    let (staff_key_owed, anchor_owed) = (row.staff_key_owed(), row.anchor_owed());
+    // Polled every two seconds while an import runs; the signed emoji packs are
+    // the bulk of a big server's plan and the page reads nothing of them.
+    let mut plan = row.plan;
+    plan.checkpoints.owner_emoji_packs = None;
     Ok(Json(json!({
         "importId": row.import_id, "status": row.status, "statusDetail": row.status_detail,
-        "plan": row.plan, "communityId": row.community_id, "inviteUrl": invite_url,
-        "staffKeyOwed": row.staff_key_owed(), "anchorOwed": row.anchor_owed(),
+        "plan": plan, "communityId": row.community_id, "inviteUrl": invite_url,
+        "staffKeyOwed": staff_key_owed, "anchorOwed": anchor_owed,
     }))
     .into_response())
 }
@@ -591,8 +596,8 @@ async fn import_action(st: &AppState, headers: &HeaderMap, id: &str, act: impl A
 async fn import_prepare(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<PrepareBody>) -> Res {
     let importer = st.importer.clone();
     import_action(&st, &headers, &id, async |owner| {
-        let (owner_pk, templates) = importer.prepare(&id, owner, body).await?;
-        Ok(json!({ "ownerPk": owner_pk, "templates": templates }))
+        let prepared = importer.prepare(&id, owner, body).await?;
+        Ok(json!({ "ownerPk": prepared.owner, "templates": prepared.templates, "emojiPacks": prepared.emoji_packs }))
     })
     .await
 }

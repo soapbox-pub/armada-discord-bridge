@@ -377,6 +377,17 @@ pub struct OwnerSignTemplate {
     pub template: EventTemplate,
 }
 
+/// One of the guild's emoji packs, for the owner's browser to save privately:
+/// `template` is a kind-30030 set with only its random `d` in the open, and its
+/// `content` is the owner's signer's NIP-44 encryption, to the owner, of
+/// `private_tags` (Armada's private pack; armada/src/lib/emojiPackEvent.ts).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivatePackTemplate {
+    pub template: EventTemplate,
+    pub private_tags: Vec<Vec<String>>,
+}
+
 /// A signed event as it comes back from the browser (NIP-07 / local nsec).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedSeal {
@@ -468,7 +479,16 @@ pub struct ImportCheckpoints {
     pub owner_channel_keys_sent_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_channel_keys_error: Option<String>,
-    /// kind 30030 guild emoji pack, addressable at `30030:<opPk>:discord-import`.
+    /// The guild's emoji packs as prepared for the owner to save privately,
+    /// content empty: what their signed copies must match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_emoji_pack_templates: Option<Vec<EventTemplate>>,
+    /// Those packs as the owner's signer encrypted and signed them; absent when
+    /// it couldn't, and then the guild's emoji are saved nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_emoji_packs: Option<Vec<SignedSeal>>,
+    /// The first of the owner's private emoji packs, `30030:<owner>:<d>`. On
+    /// imports from before they were private, the op key's public pack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emoji_pack_address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

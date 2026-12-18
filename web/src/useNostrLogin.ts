@@ -28,10 +28,11 @@ const LOGIN_STORE = "portal:nostr-login";
 
 /**
  * What the portal asks a remote signer for up front (NIP-46 `perms`), so it can
- * be granted once: re-wrapping the staff key (lib/staffKey.ts), the seals of an
- * import and of the community's details, and the NIP-98 bridge approval.
+ * be granted once: re-wrapping the staff key (lib/staffKey.ts) and encrypting
+ * the server's private emoji packs, the seals of an import and of the
+ * community's details, those packs, and the NIP-98 bridge approval.
  */
-const SIGNER_PERMS = ["nip44_encrypt", "nip44_decrypt", "sign_event:20013", "sign_event:20014", "sign_event:27235"];
+const SIGNER_PERMS = ["nip44_encrypt", "nip44_decrypt", "sign_event:20013", "sign_event:20014", "sign_event:30030", "sign_event:27235"];
 
 /** How long a bunker:// signer gets to answer the connect before the login gives up. */
 const BUNKER_CONNECT_MS = 60_000;

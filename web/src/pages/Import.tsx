@@ -4,7 +4,7 @@ import { Navigate, Route, Routes, useNavigate, useSearchParams } from "react-rou
 import type { NostrEvent } from "nostr-tools/pure";
 
 import { api } from "@/api";
-import type { ImportChannel, ImportPlanView, OwnerSignTemplate } from "@/api";
+import type { ImportChannel, ImportPlanView, OwnerSignTemplate, PrivatePackTemplate } from "@/api";
 import { GuildIcon, SectionLabel } from "@/components/common";
 import { DiscordMark } from "@/components/brand/marks";
 import { PickRow, WizardShell, WizardStepBody, useFlowNav } from "@/components/WizardShell";
@@ -12,6 +12,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { toast } from "@/components/ui/toaster";
 import { deliverStaffKey } from "@/lib/staffKey";
 import { cn, errText, plural } from "@/lib/utils";
 import { NostrLogin } from "@/NostrLogin";
@@ -256,7 +257,7 @@ function ReviewStep() {
     setError("");
     try {
       setSigningStep("Preparing the community…");
-      const prep = await api<{ ownerPk: string; templates: OwnerSignTemplate[] }>(`/api/imports/${draft.importId}/prepare`, {
+      const prep = await api<{ ownerPk: string; templates: OwnerSignTemplate[]; emojiPacks?: PrivatePackTemplate[] }>(`/api/imports/${draft.importId}/prepare`, {
         method: "POST",
         body: JSON.stringify({
           ownerNpub: login.pk,
@@ -269,8 +270,9 @@ function ReviewStep() {
         setSigningStep(`Signing as owner (${i + 1} of ${prep.templates.length})…`);
         signed.push(await login.signTemplate(prep.templates[i].template));
       }
+      const emojiPacks = await savePrivately(prep.ownerPk, prep.emojiPacks ?? []);
       setSigningStep("Starting the import…");
-      await api(`/api/imports/${draft.importId}/confirm`, { method: "POST", body: JSON.stringify({ signedEvents: signed }) });
+      await api(`/api/imports/${draft.importId}/confirm`, { method: "POST", body: JSON.stringify({ signedEvents: signed, emojiPacks }) });
       const id = draft.importId!;
       // While the owner is still here with their key: without it, Armada lets
       // them change nothing. A failure (an extension without NIP-44, say)
@@ -283,6 +285,28 @@ function ReviewStep() {
       setSigningStep("");
       setError(errText(e));
       setBusy(false);
+    }
+  }
+
+  /**
+   * The server's custom emoji, saved as the owner's private packs: encrypted to
+   * them, so only their Armada reads them. A signer that can't encrypt, or a
+   * refusal, saves none and the import goes on without them.
+   */
+  async function savePrivately(ownerPk: string, packs: PrivatePackTemplate[]): Promise<NostrEvent[]> {
+    if (packs.length === 0) return [];
+    try {
+      const nip44 = login.nip44Signer();
+      const saved: NostrEvent[] = [];
+      for (const [i, pack] of packs.entries()) {
+        setSigningStep(packs.length > 1 ? `Saving the server's emoji privately (${i + 1} of ${packs.length})…` : "Saving the server's emoji privately…");
+        const content = await nip44.encrypt(ownerPk, JSON.stringify(pack.privateTags));
+        saved.push(await login.signTemplate({ ...pack.template, content }));
+      }
+      return saved;
+    } catch (e) {
+      toast({ title: "Custom emoji not saved", description: `${errText(e)} The rest of the import goes ahead.` });
+      return [];
     }
   }
 
@@ -416,6 +440,15 @@ function ReviewStep() {
                 Some Discord permissions have no Armada equivalent. Hover a role to see what it loses.
               </p>
             )}
+          </Section>
+        )}
+
+        {plan.emojis.length > 0 && (
+          <Section title="Custom emoji">
+            <p className="text-xs text-muted-foreground">
+              Saved to your account as a private emoji pack that only you can see. In Armada, add it to your emoji from
+              Settings › Emoji packs, and share it from there if you like.
+            </p>
           </Section>
         )}
 
