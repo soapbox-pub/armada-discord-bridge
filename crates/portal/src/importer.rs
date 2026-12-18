@@ -160,6 +160,10 @@ pub struct PrepareBody {
     /// Community relay set; defaults to IMPORT_DEFAULT_RELAYS, then stock.
     pub relays: Option<Vec<String>>,
     pub channels: Option<Vec<ChannelToggle>>,
+    /// The community's owner salt, 64-hex, from the owner's own client: the id
+    /// it commits to is then one the client knows is new, so the founding
+    /// editions it signs bind to no Community it already has.
+    pub owner_salt: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -180,6 +184,9 @@ pub struct Prepared {
     pub owner: String,
     pub templates: Vec<OwnerSignTemplate>,
     pub emoji_packs: Vec<PrivatePackTemplate>,
+    /// The community root, the owner's own: their client opens the Guestbook Join
+    /// it is asked to sign with it, so what it signs is a Join and nothing else.
+    pub community_root: String,
 }
 
 /// Emoji per private pack. Discord's own cap per kind, still or animated, and
@@ -477,6 +484,7 @@ impl Importer {
             bail!("import is {}, not previewed", row.status);
         }
         let owner = parse_admin_pubkey(body.owner_npub.as_deref().unwrap_or("")).context("connect your Armada account (npub) first")?;
+        let owner_salt = body.owner_salt.as_deref().map(|s| hex32(s).context("ownerSalt must be 64 hex characters")).transpose()?;
 
         // One live community per guild. A second one would wire a parallel
         // bridge onto the same Discord channels and silently steal them from
@@ -537,7 +545,26 @@ impl Importer {
         // Mint under the USER's key. Re-preparing (e.g. a different account
         // reconnected) re-mints from scratch: nothing has been published.
         let op = Keys::generate();
-        let community = Membership::mint(&plan.community_name, &owner, plan.relays.clone(), now_ms());
+        let community = match owner_salt {
+            Some(salt) => Membership::genesis(&owner, &salt, &random32(), Some(&random32()), plan.relays.clone(), plan.community_name.clone(), now_ms()),
+            None => Membership::mint(&plan.community_name, &owner, plan.relays.clone(), now_ms()),
+        };
+        if owner_salt.is_some() {
+            // A salt the owner already used names a Community that already exists.
+            let taken = self
+                .pool
+                .get()
+                .await?
+                .query_opt(
+                    "SELECT 1 FROM imports WHERE community_id = $1 AND import_id <> ($2::text)::uuid
+                     UNION ALL SELECT 1 FROM bridges WHERE community_id = $1 LIMIT 1",
+                    &[&community.community_id, &import_id],
+                )
+                .await?;
+            if taken.is_some() {
+                bail!("that community already exists; start the import again");
+            }
+        }
         let cid = community.id();
         let k = self.env.seal_key_hex.clone();
         let sealed_secret = || anyhow::Ok(hex::encode(seal(&k, &to_hex(&random32()))?));
@@ -675,7 +702,7 @@ impl Importer {
                 ],
             )
             .await?;
-        Ok(Prepared { owner, templates, emoji_packs })
+        Ok(Prepared { owner, templates, emoji_packs, community_root: community.root.clone() })
     }
 
     /// Verify the owner's signatures against the prepared templates and launch.
@@ -705,15 +732,22 @@ impl Importer {
         }
         plan.checkpoints.owner_signed_seals = Some(signed);
         plan.checkpoints.owner_emoji_packs = None;
-        self.pool
+        // Only onto the mint these were signed for: a prepare landing since the read
+        // re-minted the community, op and secrets, which the read plan no longer matches.
+        let minted = plan.checkpoints.grant_hash_hex.clone().unwrap_or_default();
+        let updated = self
+            .pool
             .get()
             .await?
             .execute(
                 "UPDATE imports SET plan = $2, history_progress = '{}', status = 'publishing', status_detail = NULL, updated_at = now()
-                 WHERE import_id = ($1::text)::uuid",
-                &[&import_id, &plan_json(&plan)],
+                 WHERE import_id = ($1::text)::uuid AND status = 'awaiting_sigs' AND plan->'checkpoints'->>'grantHashHex' = $3",
+                &[&import_id, &plan_json(&plan), &minted],
             )
             .await?;
+        if updated == 0 {
+            bail!("the import was prepared again since; sign the new one");
+        }
         self.launch(import_id);
         Ok(())
     }
@@ -2296,13 +2330,36 @@ mod tests {
             .get(0);
 
         let owner = Keys::generate();
+        let salt = concord::random32();
         let body = PrepareBody {
             owner_npub: Some(owner.public_key().to_bech32().unwrap()),
             relays: Some(vec!["wss://relay.test".into()]),
             channels: Some(vec![ChannelToggle { discord_id: format!("{p}22"), bridge: Some(true), ..Default::default() }]),
+            owner_salt: Some(hex::encode(salt)),
         };
-        let prepared = importer.prepare(&import_id, &owner_discord, body).await.unwrap();
+        let prepared = importer.prepare(&import_id, &owner_discord, body.clone()).await.unwrap();
         assert_eq!(prepared.owner, owner.public_key().to_hex());
+        // The id commits to the owner's own salt, so the client knows the Community is new.
+        let cid = concord::derive::community_id_of(&hex32(&prepared.owner).unwrap(), &salt);
+        // And the root opens the Join it signs: a Join, the owner's, and nothing else.
+        let gb = concord::derive::guestbook_group_key(&hex32(&prepared.community_root).unwrap(), &cid, 0);
+        let join_template = &prepared.templates.iter().find(|t| t.purpose == OwnerSignPurpose::OwnerJoin).unwrap().template;
+        let join: serde_json::Value = serde_json::from_str(&concord::nip44::decrypt_str(&gb.conv_key, &join_template.content).unwrap()).unwrap();
+        assert_eq!((join["kind"].as_u64(), join["content"].as_str(), join["pubkey"].as_str()), (Some(kinds::JOIN_LEAVE as u64), Some("join"), Some(prepared.owner.as_str())));
+        // A salt already spent on a Community names one that exists.
+        let second: String = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "INSERT INTO imports (owner_discord_id, discord_guild_id, plan) VALUES ($1, $2, $3) RETURNING import_id::text",
+                &[&owner_discord, &format!("{guild_id}9"), &plan_json(&plan)],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let err = importer.prepare(&second, &owner_discord, body).await.unwrap_err();
+        assert!(format!("{err:#}").contains("already exists"), "{err:#}");
         let templates = prepared.templates;
 
         // A signature from anyone but the owner is refused.
@@ -2588,7 +2645,7 @@ mod tests {
             .unwrap()
             .get(0);
         let owner = Keys::generate();
-        let body = PrepareBody { owner_npub: Some(owner.public_key().to_bech32().unwrap()), relays: Some(vec!["wss://relay.test".into()]), channels: None };
+        let body = PrepareBody { owner_salt: None, owner_npub: Some(owner.public_key().to_bech32().unwrap()), relays: Some(vec!["wss://relay.test".into()]), channels: None };
         let templates = importer.prepare(&import_id, &owner_discord, body).await.unwrap().templates;
         // Prepared as before the owner signed genesis metadata: only the op's is published.
         pool.get()

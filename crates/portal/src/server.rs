@@ -597,7 +597,7 @@ async fn import_prepare(State(st): State<AppState>, headers: HeaderMap, Path(id)
     let importer = st.importer.clone();
     import_action(&st, &headers, &id, async |owner| {
         let prepared = importer.prepare(&id, owner, body).await?;
-        Ok(json!({ "ownerPk": prepared.owner, "templates": prepared.templates, "emojiPacks": prepared.emoji_packs }))
+        Ok(json!({ "ownerPk": prepared.owner, "templates": prepared.templates, "emojiPacks": prepared.emoji_packs, "communityRoot": prepared.community_root }))
     })
     .await
 }
