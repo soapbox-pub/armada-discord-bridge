@@ -55,11 +55,19 @@ export function CopyButton({ value, label = "Copy", className }: { value: string
   );
 }
 
-/** A server or community: cut-square, as armada draws vessels (people stay round). */
 export function GuildIcon({ name, icon, className }: { name: string; icon?: string; className?: string }) {
-  if (icon) return <img src={icon} alt="" referrerPolicy="no-referrer" className={cn("size-9 shrink-0 clip-corner-lg object-cover", className)} />;
+  if (icon) return <img src={icon} alt="" referrerPolicy="no-referrer" className={cn("size-9 shrink-0 rounded-full object-cover", className)} />;
   return (
-    <span className={cn("grid size-9 shrink-0 place-items-center clip-corner-lg bg-secondary font-semibold text-xs uppercase text-muted-foreground", className)}>
+    <span className={cn("grid size-9 shrink-0 place-items-center rounded-full bg-muted font-mono text-xs lowercase", className)}>
+      {name.slice(0, 2)}
+    </span>
+  );
+}
+
+/** An Armada community, by its initials: cut-square, as armada's rail draws one. */
+export function CommunityTile({ name, className }: { name: string; className?: string }) {
+  return (
+    <span className={cn("grid size-10 shrink-0 place-items-center clip-corner-lg bg-secondary text-xs font-semibold uppercase text-muted-foreground", className)}>
       {name.slice(0, 2)}
     </span>
   );

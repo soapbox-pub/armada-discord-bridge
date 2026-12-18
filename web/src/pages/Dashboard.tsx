@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { api, type BridgeSummary } from "@/api";
-import { ChannelName, GuildIcon, LIST_CARD, ListGroup, ListRow, StatusPill } from "@/components/common";
+import { ChannelName, CommunityTile, LIST_CARD, ListGroup, ListRow, StatusPill } from "@/components/common";
 import { DiscordMark } from "@/components/brand/marks";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -184,7 +184,7 @@ function CommunityCard({ community }: { community: Community }) {
   return (
     <section className={LIST_CARD}>
       <header className="flex min-h-16 items-center gap-3 py-3 pl-3 pr-2">
-        <GuildIcon name={community.name} className="size-10" />
+        <CommunityTile name={community.name} />
         <div className="min-w-0 flex-1">
           <h2 className="truncate font-semibold">{community.name}</h2>
           <p className="truncate text-xs text-muted-foreground">

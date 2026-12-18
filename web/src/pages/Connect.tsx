@@ -1,11 +1,11 @@
-import { Check, ChevronRight, Link2, Loader2, Plus, Server } from "lucide-react";
+import { Check, Link2, Loader2, Plus, Server } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useNavigate, useSearchParams } from "react-router-dom";
 
 import { api, listBridges, type BridgeSummary } from "@/api";
 import { GuildIcon } from "@/components/common";
 import { Crest, DiscordMark } from "@/components/brand/marks";
-import { PickList, PickRow, WizardShell, WizardStepBody, useFlowNav } from "@/components/WizardShell";
+import { PickRow, WizardShell, WizardStepBody, useFlowNav } from "@/components/WizardShell";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -221,7 +221,7 @@ function ServerStep() {
         description="Which Discord server?"
       >
         <div className="space-y-3">
-          <PickList>
+          <div className="space-y-1.5">
             {guilds.map((g) => (
               <PickRow
                 key={g.id}
@@ -237,12 +237,12 @@ function ServerStep() {
               </PickRow>
             ))}
             <PickRow selected={none} onClick={() => setNone(true)}>
-              <span className="grid size-9 shrink-0 place-items-center clip-corner-lg bg-secondary text-muted-foreground">
+              <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-secondary text-muted-foreground">
                 <Plus className="size-4" />
               </span>
               <span className="min-w-0 flex-1 text-sm font-medium">I don't have a Discord server yet</span>
             </PickRow>
-          </PickList>
+          </div>
           {none ? (
             <Alert>
               <AlertDescription className="space-y-3 text-left text-xs leading-relaxed">
@@ -328,38 +328,29 @@ function ArmadaStep() {
         description={<>Bridge <span className="text-foreground">{guild?.name ?? "the server"}</span> with…</>}
       >
         <div className="space-y-5 text-left">
-          <PickList>
-            <PickRow selected={false} onClick={() => navigate(`/import?guild=${draft.guildId}`)}>
-              <span className="grid size-9 shrink-0 place-items-center clip-corner-lg bg-primary/15 text-primary">
-                <Server className="size-4" />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block text-sm font-medium">A new community</span>
-                <span className="block text-xs text-muted-foreground">Copied from this server. You own it.</span>
-              </span>
-              <ChevronRight className="size-4 shrink-0 text-muted-foreground/70" />
-            </PickRow>
-          </PickList>
+          <PickRow selected={false} onClick={() => navigate(`/import?guild=${draft.guildId}`)}>
+            <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-primary/15 text-primary">
+              <Server className="size-4" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium">A new community</span>
+              <span className="block text-xs text-muted-foreground">Copied from this server. You own it.</span>
+            </span>
+          </PickRow>
 
           {known.length > 0 && (
             <div className="space-y-1.5">
-              <p className="pl-3 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">Yours</p>
-              <PickList>
-                {known.map((c) => (
-                  <PickRow key={c.id} selected={false} onClick={() => void open({ fromBridgeId: c.source.bridge_id }, c.id)}>
-                    <Crest className="size-9 shrink-0" />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm font-medium">{c.name}</span>
-                      <span className="block text-xs text-muted-foreground">{plural(c.channels, "channel")} bridged</span>
-                    </span>
-                    {busy === c.id ? (
-                      <Loader2 className="size-4 animate-spin text-muted-foreground" />
-                    ) : (
-                      <ChevronRight className="size-4 shrink-0 text-muted-foreground/70" />
-                    )}
-                  </PickRow>
-                ))}
-              </PickList>
+              <p className="text-2xs font-semibold uppercase tracking-wider text-muted-foreground">Yours</p>
+              {known.map((c) => (
+                <PickRow key={c.id} selected={false} onClick={() => void open({ fromBridgeId: c.source.bridge_id }, c.id)}>
+                  <Crest className="size-9 shrink-0" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium">{c.name}</span>
+                    <span className="block text-xs text-muted-foreground">{plural(c.channels, "channel")} bridged</span>
+                  </span>
+                  {busy === c.id && <Loader2 className="size-4 animate-spin text-muted-foreground" />}
+                </PickRow>
+              ))}
             </div>
           )}
 
@@ -370,7 +361,7 @@ function ArmadaStep() {
               if (invite.trim() && !busy) void open({ inviteUrl: invite.trim() }, "invite");
             }}
           >
-            <p className="pl-3 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">Another one</p>
+            <p className="text-2xs font-semibold uppercase tracking-wider text-muted-foreground">Another one</p>
             <div className="relative">
               <Link2 className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
               <Input
@@ -418,7 +409,7 @@ function DoneStep() {
       >
         <div className="space-y-4">
           {!live && result.confirmCode && (
-            <code className="mx-auto block w-fit clip-corner bg-chrome-deep px-3 py-1.5 font-mono text-sm text-foreground">
+            <code className="mx-auto block w-fit rounded-chrome border border-dashed border-border bg-chrome-deep px-3 py-1.5 font-mono text-sm text-foreground">
               /bridge confirm {result.confirmCode}
             </code>
           )}

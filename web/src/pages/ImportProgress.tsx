@@ -175,7 +175,7 @@ export function ImportProgress() {
                     Open your community in Armada <ExternalLink className="opacity-60" />
                   </a>
                 </Button>
-                <div className="flex items-center gap-2 clip-corner-lg bg-foreground/[0.05] py-1 pl-3 pr-1">
+                <div className="flex items-center gap-2 rounded-lg bg-secondary/40 py-1 pl-3 pr-1">
                   <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">{status.inviteUrl}</span>
                   <CopyButton value={status.inviteUrl} label="Copy invite link" />
                 </div>
@@ -257,7 +257,7 @@ export function ImportProgress() {
         }
       >
         <div className="space-y-3 text-left">
-          <ol className="space-y-1 clip-panel bg-chrome p-3">
+          <ol className="space-y-1 rounded-lg bg-secondary/40 p-3">
             {stages.map((s) => (
               <Stage key={s.label} {...s} />
             ))}
@@ -321,7 +321,7 @@ function Stage({ state, label, value, progress }: { state: StageState; label: st
 
 function Box({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <div className="space-y-1 clip-panel bg-chrome p-3">
+    <div className="space-y-1 rounded-lg bg-secondary/40 p-3">
       <SectionLabel>{title}</SectionLabel>
       {children}
     </div>

@@ -3,7 +3,6 @@ import { useCallback, useEffect, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
 import { AsciiSea } from "@/components/brand/AsciiSea";
-import { LIST_CARD } from "@/components/common";
 import { cn } from "@/lib/utils";
 
 /** Marks a history entry as pushed by a wizard step, so Back can pop it. */
@@ -162,12 +161,7 @@ export function WizardStepBody({
   );
 }
 
-/** A wizard list (servers, communities): one card of rows parted by gaps, as armada lists are. */
-export function PickList({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn(LIST_CARD, className)}>{children}</div>;
-}
-
-/** A selectable row in a PickList. */
+/** A selectable row in a wizard list (servers, channels). */
 export function PickRow({
   selected,
   onClick,
@@ -183,8 +177,8 @@ export function PickRow({
       onClick={onClick}
       aria-pressed={selected}
       className={cn(
-        "gutter-tick flex min-h-[3.25rem] w-full items-center gap-3 px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:bg-accent/40 touch:min-h-14",
-        selected ? "is-active bg-primary/15 text-foreground" : "hover:bg-accent/40 active:bg-accent/60",
+        "flex w-full items-center gap-3 clip-corner-lg p-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        selected ? "bg-primary/15 text-foreground" : "bg-secondary/40 hover:bg-secondary/70",
       )}
     >
       {children}
