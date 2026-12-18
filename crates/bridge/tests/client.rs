@@ -554,6 +554,26 @@ async fn a_sealed_channels_creator_and_layout_open_with_the_held_key() {
 }
 
 #[tokio::test]
+async fn clients_whose_keys_open_different_creators_share_one_guestbook_reading() {
+    let w = world();
+    let (id, key) = ([0x71; 32], [0x72; 32]);
+    let (keyed, keyless) = (Keys::generate(), Keys::generate());
+    let mut held = w.community.clone();
+    held.adopt_channel_key(&hex::encode(id), 1, &key);
+    let a = ConcordClient::new(held, Arc::new(w.relay.clone()), keyed.clone());
+    a.sync_control().await.unwrap();
+    a.set_folded(ranked_fold(&w, id, key, &keyed));
+    let b = ConcordClient::sharing_fold(w.community.clone(), keyless, &a);
+    // A's key opens the Channel's creator, so A reads the fold through its own copy...
+    assert!(!Arc::ptr_eq(&a.folded().unwrap(), &b.folded().unwrap()));
+    // ...but no creator bears on the Guestbook: one reading serves both, and
+    // neither's turns the other's out.
+    let first = a.guestbook_view().unwrap();
+    assert!(Arc::ptr_eq(&first, &b.guestbook_view().unwrap()));
+    assert!(Arc::ptr_eq(&first, &a.guestbook_view().unwrap()));
+}
+
+#[tokio::test]
 async fn the_first_fold_reads_running_timeouts_so_catch_up_judges_by_them() {
     use concord::judge::Verdict;
     let w = world();

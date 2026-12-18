@@ -298,6 +298,29 @@ async fn a_kick_of_a_running_bridge_is_reported_and_only_that_one() {
 }
 
 #[tokio::test]
+async fn a_communitys_bridges_share_one_reading_of_its_guestbook() {
+    let w = world();
+    let general = concord::random32();
+    w.channel(general, "general", false);
+    let rt = w.open(Arc::default()).await;
+    let (a, b) = (Keys::generate(), Keys::generate());
+    let ca = rt.client_for(w.community.clone(), a.clone());
+    let cb = rt.client_for(w.community.clone(), b.clone());
+    let (_, on_a) = inbox();
+    let _a = rt.attach("a", ca.clone(), ca.channel(&hex::encode(general)).unwrap(), on_a);
+    assert!(ca.ensure_joined(bridge::client::now_ms(), None).await.unwrap());
+    eventually("the Guestbook read whole", || ca.guestbook_view().is_some()).await;
+    // Read once for the community, not once per bridge.
+    assert!(Arc::ptr_eq(&ca.guestbook_view().unwrap(), &cb.guestbook_view().unwrap()));
+    // A bridge holding other roots, as one a Refounding left out does, reads its own.
+    let mut elsewhere = w.community.clone();
+    elsewhere.root = hex::encode(concord::random32());
+    let cc = rt.client_for(elsewhere, Keys::generate());
+    assert!(!Arc::ptr_eq(&ca.guestbook_view().unwrap(), &cc.guestbook_view().unwrap()));
+    assert!(Arc::ptr_eq(&ca.guestbook_view().unwrap(), &cb.guestbook_view().unwrap()), "and the community's own reading stays");
+}
+
+#[tokio::test]
 async fn a_refounding_while_running_moves_each_kept_bridge_and_the_shared_fold_and_pauses_the_one_left_out() {
     let w = world();
     let general = concord::random32();

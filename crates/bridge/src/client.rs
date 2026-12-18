@@ -32,6 +32,7 @@ use concord::delivery::ParsedDelivery;
 use concord::writers::{current_writer, ledger_locked, rides_writer_address, writer_bit};
 use nostr::prelude::*;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 
 use crate::recent::RecentIds;
@@ -257,8 +258,34 @@ pub struct GuestbookView {
     pub pictures: HashMap<String, Picture>,
 }
 
-/// The reading of the Guestbook last made, the fold and generation it read.
-type GuestbookCache = std::sync::Mutex<Option<(Arc<FoldedControl>, u64, Arc<GuestbookView>)>>;
+/// The Guestbook's last readings, shared by every client of one community
+/// (`sharing_fold`) as the entries they read are: a reading depends on the
+/// shared fold, the entries' generation and the roots it is read by, never on
+/// the client, so a community's bridges hold one between them, not one each.
+type GuestbookCache = std::sync::Mutex<Vec<GuestbookReading>>;
+
+struct GuestbookReading {
+    fold: Arc<FoldedControl>,
+    generation: u64,
+    roots: [u8; 32],
+    view: Arc<GuestbookView>,
+}
+
+/// Readings kept at once: one per set of roots a community's clients hold, as a
+/// bridge a Refounding left out holds others; almost always one.
+const GUESTBOOK_READINGS: usize = 4;
+
+/// What a reading depends on besides the fold and the entries: the roots it is
+/// read by, which name the live epoch's Guestbook and each held epoch's minter
+/// (CORD-02 §5). A digest, so the cache holds no copy of a root.
+fn guestbook_roots(community: &Membership) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(format!("{}:{}", community.root_epoch, community.root));
+    for r in &community.held_roots {
+        digest.update(format!("|{}:{}:{}", r.epoch, r.key, r.refounder.as_deref().unwrap_or("")));
+    }
+    digest.finalize().into()
+}
 
 /// Told of each Kick the live Guestbook takes.
 pub type KickHandler = Arc<dyn Fn(&Opened) + Send + Sync>;
@@ -293,7 +320,7 @@ pub struct ConcordClient {
     folded: FoldCell,
     keyed: KeyedCache,
     guestbook: GuestbookCell,
-    guestbook_view: GuestbookCache,
+    guestbook_view: Arc<GuestbookCache>,
     on_kick: RwLock<Option<KickHandler>>,
     /// Every identity's writer keys for restricted Channels (CORD-03 §1).
     writers: RwLock<WriterBook>,
@@ -317,7 +344,7 @@ impl ConcordClient {
             folded: FoldCell::default(),
             keyed: KeyedCache::default(),
             guestbook: GuestbookCell::default(),
-            guestbook_view: GuestbookCache::default(),
+            guestbook_view: Arc::default(),
             on_kick: RwLock::default(),
             writers: RwLock::default(),
             writer_read: tokio::sync::Mutex::default(),
@@ -338,7 +365,7 @@ impl ConcordClient {
             folded: with.folded.clone(),
             keyed: KeyedCache::default(),
             guestbook: with.guestbook.clone(),
-            guestbook_view: GuestbookCache::default(),
+            guestbook_view: with.guestbook_view.clone(),
             on_kick: RwLock::default(),
             writers: RwLock::default(),
             writer_read: tokio::sync::Mutex::default(),
@@ -355,10 +382,9 @@ impl ConcordClient {
     pub fn set_community(&self, community: Membership) {
         debug_assert_eq!(community.community_id, self.community().community_id);
         *self.community.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(community);
-        // The creators a keyed fold opened depend on the keys held, and the
-        // Guestbook's reading on the roots.
+        // The creators a keyed fold opened depend on the keys held. The Guestbook's
+        // reading depends on the roots, which its readings are keyed by.
         *self.keyed.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.guestbook_view.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// The writer keys the primary holds.
@@ -626,7 +652,9 @@ impl ConcordClient {
     /// judged as the Roster stands. `None` until a whole read held it. Cached
     /// per fold and per entry taken: every judged post reads it.
     pub fn guestbook_view(&self) -> Option<Arc<GuestbookView>> {
-        let f = self.folded()?;
+        // The shared fold, not this client's keyed reading of it: no Channel's
+        // creator bears on the Guestbook, so the community's clients share a reading.
+        let f = self.folded.read().unwrap_or_else(|e| e.into_inner()).clone()?;
         let generation = {
             let book = self.guestbook.read().unwrap_or_else(|e| e.into_inner());
             if !book.whole {
@@ -634,12 +662,12 @@ impl ConcordClient {
             }
             book.generation
         };
+        let roots = guestbook_roots(&self.community());
+        // Held while reading: another client of the community wanting the same
+        // reading waits for this one rather than making its own.
         let mut cache = self.guestbook_view.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((from, at, view)) = cache.as_ref()
-            && Arc::ptr_eq(from, &f)
-            && *at == generation
-        {
-            return Some(view.clone());
+        if let Some(reading) = cache.iter().find(|r| Arc::ptr_eq(&r.fold, &f) && r.generation == generation && r.roots == roots) {
+            return Some(reading.view.clone());
         }
         let timeouts = self.timeouts();
         let cid = self.community().id();
@@ -651,7 +679,12 @@ impl ConcordClient {
             GuestbookView { history: guestbook_history(opened, opts), members: coalesce(opened, opts), nicknames: shown.nicknames, pictures: shown.pictures }
         });
         let view = Arc::new(view);
-        *cache = Some((f, generation, view.clone()));
+        // A reading of an older fold or generation is spent.
+        cache.retain(|r| Arc::ptr_eq(&r.fold, &f) && r.generation == generation);
+        if cache.len() >= GUESTBOOK_READINGS {
+            cache.remove(0);
+        }
+        cache.push(GuestbookReading { fold: f, generation, roots, view: view.clone() });
         Some(view)
     }
 
