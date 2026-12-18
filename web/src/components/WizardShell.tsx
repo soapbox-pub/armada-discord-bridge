@@ -3,6 +3,7 @@ import { useCallback, useEffect, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
 import { AsciiSea } from "@/components/brand/AsciiSea";
+import { LIST_CARD } from "@/components/common";
 import { cn } from "@/lib/utils";
 
 /** Marks a history entry as pushed by a wizard step, so Back can pop it. */
@@ -84,7 +85,7 @@ export function WizardShell({
         {onBack ? (
           <IconButton label="Back" onClick={onBack}><ArrowLeft className="size-5" /></IconButton>
         ) : (
-          <div className="size-9" />
+          <div className="size-9 touch:size-11" />
         )}
         {total > 0 && (
           <span className="font-mono text-xs text-muted-foreground">
@@ -94,7 +95,7 @@ export function WizardShell({
         {onClose ? (
           <IconButton label="Close" onClick={onClose}><X className="size-5" /></IconButton>
         ) : (
-          <div className="size-9" />
+          <div className="size-9 touch:size-11" />
         )}
       </div>
 
@@ -130,7 +131,7 @@ function IconButton({ label, onClick, children }: { label: string; onClick: () =
       aria-label={label}
       title={label}
       onClick={onClick}
-      className="grid size-9 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="grid size-9 place-items-center clip-corner-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring touch:size-11"
     >
       {children}
     </button>
@@ -161,7 +162,12 @@ export function WizardStepBody({
   );
 }
 
-/** A selectable row in a wizard list (servers, channels). */
+/** A wizard list (servers, communities): one card of rows parted by gaps, as armada lists are. */
+export function PickList({ children, className }: { children: ReactNode; className?: string }) {
+  return <div className={cn(LIST_CARD, className)}>{children}</div>;
+}
+
+/** A selectable row in a PickList. */
 export function PickRow({
   selected,
   onClick,
@@ -177,8 +183,8 @@ export function PickRow({
       onClick={onClick}
       aria-pressed={selected}
       className={cn(
-        "flex w-full items-center gap-3 clip-corner-lg p-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-        selected ? "bg-primary/15 text-foreground" : "bg-secondary/40 hover:bg-secondary/70",
+        "gutter-tick flex min-h-[3.25rem] w-full items-center gap-3 px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:bg-accent/40 touch:min-h-14",
+        selected ? "is-active bg-primary/15 text-foreground" : "hover:bg-accent/40 active:bg-accent/60",
       )}
     >
       {children}

@@ -4,6 +4,7 @@ import { Navigate, useNavigate } from "react-router-dom";
 
 import { ApiError, api } from "@/api";
 import { Crest, DiscordMark } from "@/components/brand/marks";
+import { LIST_CARD } from "@/components/common";
 import { WizardStepBody, useFlowNav } from "@/components/WizardShell";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -195,7 +196,7 @@ export function ChannelMapStep() {
         ) : (
           <>
             {choosable && (
-              <div className="grid grid-cols-2 gap-1 rounded-lg bg-secondary/40 p-1">
+              <div className="grid grid-cols-2 gap-1 clip-panel bg-chrome p-1 [--pad:0.25rem]">
                 {(
                   [
                     ["pair", "Matching names"],
@@ -208,8 +209,8 @@ export function ChannelMapStep() {
                     onClick={() => choosePlan(p)}
                     aria-pressed={plan === p}
                     className={cn(
-                      "rounded-md py-2 text-sm font-medium transition-colors",
-                      plan === p ? "bg-primary/20 text-foreground" : "text-muted-foreground hover:text-foreground",
+                      "clip-corner-lg py-2 text-sm font-medium transition-colors touch:py-3",
+                      plan === p ? "bg-primary/20 text-foreground" : "text-muted-foreground hover:bg-accent/40 hover:text-foreground",
                     )}
                   >
                     {label}
@@ -218,7 +219,7 @@ export function ChannelMapStep() {
               </div>
             )}
 
-            <div className="divide-y divide-chrome/60 overflow-hidden rounded-lg bg-secondary/30">
+            <div className={LIST_CARD}>
               {list.map((row) => (
                 <ChannelRow
                   key={row.key}
@@ -235,7 +236,7 @@ export function ChannelMapStep() {
             <Summary {...map} />
 
             {linked.length > 0 && (map.linked.some((r) => r.discord?.kind === "existing" || r.armada?.kind === "existing")) && (
-              <label className="flex cursor-pointer items-center justify-between gap-4 rounded-lg bg-secondary/30 px-4 py-3">
+              <label className="flex cursor-pointer items-center justify-between gap-4 clip-panel bg-chrome px-4 py-3">
                 <span>
                   <span className="block text-sm font-medium">Copy past messages</span>
                   <span className="block text-xs text-muted-foreground">
@@ -377,7 +378,7 @@ function Outcome({ value, options, onChange }: { value: string; options: Array<[
         aria-label="Pair with"
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="cursor-pointer appearance-none rounded bg-transparent py-0.5 pl-1 pr-5 text-right text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="cursor-pointer appearance-none clip-corner bg-transparent py-0.5 pl-1 pr-5 text-right text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
         {options.map(([v, l]) => (
           <option key={v} value={v}>
@@ -478,9 +479,9 @@ export function ConfirmStep() {
             <Checkbox checked={understood} onCheckedChange={(v) => setUnderstood(v === true)} aria-label="Understood" />
           </Task>
 
-          <div className="space-y-2 rounded-lg bg-secondary/30 p-3">
+          <div className="space-y-2 clip-panel bg-chrome p-3">
             <span className="block text-sm font-medium">Who approves on Armada?</span>
-            <div className="grid grid-cols-2 gap-1 rounded-md bg-secondary/40 p-1">
+            <div className="grid grid-cols-2 gap-1 clip-panel bg-secondary/50 p-1 [--pad:0.25rem]">
               {(
                 [
                   [false, "A moderator"],
@@ -492,7 +493,10 @@ export function ConfirmStep() {
                   type="button"
                   onClick={() => setAdminNow(value)}
                   aria-pressed={adminNow === value}
-                  className={cn("rounded py-1.5 text-sm", adminNow === value ? "bg-primary/20 text-foreground" : "text-muted-foreground")}
+                  className={cn(
+                    "clip-corner-lg py-1.5 text-sm transition-colors touch:py-2.5",
+                    adminNow === value ? "bg-primary/20 text-foreground" : "text-muted-foreground hover:bg-accent/40 hover:text-foreground",
+                  )}
                 >
                   {label}
                 </button>
@@ -515,7 +519,7 @@ export function ConfirmStep() {
 
 function Task({ done, children }: { done: boolean; children: ReactNode }) {
   return (
-    <label className={cn("flex cursor-pointer items-center gap-3 rounded-lg p-3 transition-colors", done ? "bg-accent2/10" : "bg-secondary/30")}>
+    <label className={cn("flex cursor-pointer items-center gap-3 clip-panel p-3 transition-colors", done ? "bg-accent2/10" : "bg-chrome")}>
       {children}
     </label>
   );

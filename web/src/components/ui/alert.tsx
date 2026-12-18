@@ -3,14 +3,16 @@ import * as React from "react";
 
 import { cn } from "@/lib/utils";
 
+/* A cut-corner card: fill only, unless it is a status (destructive, warning),
+   which traces a tinted edge around the chamfers as armada's status cards do. */
 const alertVariants = cva(
-  "relative w-full rounded-lg border p-4 text-sm [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:size-4 [&>svg]:text-foreground [&>svg~*]:pl-7",
+  "w-full clip-hairline-lg p-4 text-sm [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:size-4 [&>svg]:text-foreground [&>svg~*]:pl-7",
   {
     variants: {
       variant: {
-        default: "border-chrome bg-chrome/60 text-foreground",
-        destructive: "border-destructive/50 bg-destructive/5 text-destructive [&>svg]:text-destructive",
-        warning: "border-warning/40 bg-warning/5 text-foreground [&>svg]:text-warning",
+        default: "text-foreground [--fill:var(--card)]",
+        destructive: "text-destructive [--edge:var(--destructive)/0.3] [--fill:var(--destructive)/0.07] [&>svg]:text-destructive",
+        warning: "text-foreground [--edge:var(--warning)/0.3] [--fill:var(--warning)/0.07] [&>svg]:text-warning",
       },
     },
     defaultVariants: { variant: "default" },

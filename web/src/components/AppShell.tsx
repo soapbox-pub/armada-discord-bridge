@@ -25,26 +25,34 @@ import { toast } from "@/components/ui/toaster";
 import { errText } from "@/lib/utils";
 import { useMe, useSession } from "@/session";
 
-/** Signed-in chrome: the hull bar on top, content, and the footer. */
+/** Signed-in chrome: the floating top bar, content, and the footer. */
 export function AppShell() {
   return (
     <div className="flex min-h-screen flex-col">
       <TopBar />
-      <main className="mx-auto w-full max-w-3xl flex-1 px-4 pb-16 pt-8 sm:px-6 sm:pt-10">
-        <Outlet />
+      {/* The same gutter and column as the top bar, so the two line up. */}
+      <main className="w-full flex-1 px-3 pb-16 pt-6 sm:px-6 sm:pt-8">
+        <div className="mx-auto max-w-3xl">
+          <Outlet />
+        </div>
       </main>
       <Footer />
     </div>
   );
 }
 
+/**
+ * Armada's top bar: a cut-corner chrome panel floating on the page, set in
+ * from the edges by the gutter. Content scrolls under the strip it floats in
+ * and fades out at its foot, as a timeline does under armada's.
+ */
 function TopBar() {
   return (
-    <header className="sticky top-0 z-40 border-b border-chrome bg-chrome/90 backdrop-blur supports-[backdrop-filter]:bg-chrome/75">
-      <div className="mx-auto flex h-12 max-w-3xl items-center justify-between gap-3 px-4 sm:px-6">
+    <header className="sticky top-0 z-40 bg-background px-3 pt-3 after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:h-4 after:bg-gradient-to-b after:from-background after:to-transparent sm:px-6">
+      <div className="mx-auto flex h-12 max-w-3xl items-center justify-between gap-3 clip-panel bg-chrome px-2">
         <Link
           to="/"
-          className="flex items-center gap-2 rounded-md text-foreground transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex h-9 items-center gap-2 clip-corner-lg px-2 text-foreground transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <Crest className="size-6" />
           <Wordmark className="text-sm" />
@@ -64,7 +72,7 @@ function AccountMenu() {
   return (
     <>
       <DropdownMenu>
-        <DropdownMenuTrigger className="flex items-center gap-2 rounded-md py-1 pl-1 pr-1.5 text-sm transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:bg-secondary">
+        <DropdownMenuTrigger className="flex h-9 items-center gap-2 clip-corner-lg pl-1 pr-2 text-sm transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-[state=open]:bg-accent/50 touch:h-11">
           {user.avatarUrl ? (
             <img src={user.avatarUrl} alt="" referrerPolicy="no-referrer" className="size-7 rounded-full object-cover" />
           ) : (
@@ -122,10 +130,11 @@ function AccountMenu() {
 const SOURCE_URL =
   "https://gitworkshop.dev/npub1jvnpg4c6ljadf5t6ry0w9q0rnm4mksde87kglkrc993z46c39axsgq89sc/armada-discord-bridge";
 
+/** The footer as armada's landing sets it: one quiet mono line, no bar. */
 export function Footer() {
   return (
-    <footer className="border-t border-chrome bg-chrome">
-      <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-x-6 gap-y-3 px-4 py-5 sm:px-6">
+    <footer className="px-3 sm:px-6">
+      <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-x-6 gap-y-3 px-4 py-8">
         <div className="flex items-center gap-2 text-muted-foreground">
           <Crest className="size-4 opacity-70" />
           <Wordmark className="text-xs font-medium" />

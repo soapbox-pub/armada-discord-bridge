@@ -4,6 +4,7 @@ import { useRef, useState } from "react";
 import { AsciiSea } from "@/components/brand/AsciiSea";
 import { AnimatedCrest, Crest, DiscordMark, Wordmark } from "@/components/brand/marks";
 import { Footer } from "@/components/AppShell";
+import { LIST_CARD } from "@/components/common";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -91,9 +92,7 @@ export function Landing() {
 
           <div className="space-y-3">
             <h2 className="font-mono text-xl font-bold lowercase tracking-tight">questions</h2>
-            <div className="clip-hairline-lg px-5 [--fill:var(--card)]">
-              <Faq />
-            </div>
+            <Faq />
           </div>
 
           <div className="mt-6 flex flex-col items-center gap-5 text-center">
@@ -165,11 +164,12 @@ function Feature({ icon, title, children }: { icon: React.ReactNode; title: stri
 
 function Faq() {
   return (
-    <Accordion type="single" collapsible>
+    // The items are the card's rows, so its gaps part them.
+    <Accordion type="single" collapsible className={LIST_CARD}>
       <AccordionItem value="setup">
         <AccordionTrigger>How do I set up a bridge?</AccordionTrigger>
         <AccordionContent>
-          <ol className="list-decimal space-y-1 pl-5 marker:font-mono marker:text-primary">
+          <ol className="list-decimal space-y-1 pl-7 marker:font-mono marker:text-primary">
             <li>Sign in with Discord.</li>
             <li>Pick a Discord server you manage, and add the bridge bot if it isn't there yet.</li>
             <li>Pick the Armada side: a new community copied from the server, or an existing one.</li>

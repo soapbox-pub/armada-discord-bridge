@@ -1,10 +1,10 @@
-import { ArrowLeft, Check, History, Loader2, Pause, Play, Plus, Unlink } from "lucide-react";
+import { ArrowLeft, Check, History, Loader2, Pause, Play, Settings2, Unlink } from "lucide-react";
 import * as nip19 from "nostr-tools/nip19";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api, type BridgeSummary } from "@/api";
-import { ChannelName, CopyButton, SectionLabel, StatusPill } from "@/components/common";
+import { ChannelName, CopyButton, ListGroup, ListRow, SectionLabel, StatusPill } from "@/components/common";
 import { DiscordMark } from "@/components/brand/marks";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -16,12 +16,11 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
-  AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toaster";
 import { useBridges } from "@/hooks";
-import { errText } from "@/lib/utils";
+import { cn, errText } from "@/lib/utils";
 
 function npubOf(hex?: string): string | undefined {
   if (!hex || !/^[0-9a-f]{64}$/i.test(hex)) return undefined;
@@ -56,7 +55,7 @@ export function BridgeDetail() {
       <div className="flex flex-col items-center gap-4 py-16 text-center">
         <h1 className="font-mono text-2xl font-bold lowercase tracking-tight">bridge not found</h1>
         <p className="text-sm text-muted-foreground">It may have been unlinked, or it belongs to another Discord account.</p>
-        <Button asChild variant="secondary" className="clip-corner-lg">
+        <Button asChild variant="secondary">
           <Link to="/"><ArrowLeft /> All bridges</Link>
         </Button>
       </div>
@@ -68,6 +67,7 @@ export function BridgeDetail() {
 function BridgeView({ bridge: b, reload }: { bridge: BridgeSummary; reload: () => Promise<void> }) {
   const navigate = useNavigate();
   const [busy, setBusy] = useState<"" | "pause" | "resume" | "unlink" | "history">("");
+  const [confirmUnlink, setConfirmUnlink] = useState(false);
   const npub = npubOf(b.primary_pk);
   const count = Number(b.bridged_count) || 0;
 
@@ -102,12 +102,15 @@ function BridgeView({ bridge: b, reload }: { bridge: BridgeSummary; reload: () =
   }
 
   return (
-    <div className="space-y-8">
-      <Link to="/" className="inline-flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground">
+    <div className="space-y-6">
+      <Link
+        to="/"
+        className="-ml-1 inline-flex h-8 items-center gap-1.5 clip-corner-lg px-2 text-sm text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground touch:h-11"
+      >
         <ArrowLeft className="size-4" /> All bridges
       </Link>
 
-      <header className="space-y-3">
+      <header className="space-y-3 px-1">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <SectionLabel>{b.community_name ?? "Armada community"}</SectionLabel>
           <StatusPill status={b.status} live={b.live} />
@@ -133,7 +136,7 @@ function BridgeView({ bridge: b, reload }: { bridge: BridgeSummary; reload: () =
           <AlertTitle>The bridge stopped</AlertTitle>
           <AlertDescription className="space-y-3">
             <p>{b.status_detail ?? "It lost access to one side. Fix the cause, then resume it."}</p>
-            <Button size="sm" className="clip-corner" disabled={!!busy} onClick={() => void act("resume")}>
+            <Button size="sm" disabled={!!busy} onClick={() => void act("resume")}>
               {busy === "resume" ? <Loader2 className="animate-spin" /> : <Play />} Resume
             </Button>
           </AlertDescription>
@@ -144,90 +147,99 @@ function BridgeView({ bridge: b, reload }: { bridge: BridgeSummary; reload: () =
         <Alert>
           <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
             <span className="text-muted-foreground">Paused. Nothing is mirrored in either direction until you resume.</span>
-            <Button size="sm" className="clip-corner" disabled={!!busy} onClick={() => void act("resume")}>
+            <Button size="sm" disabled={!!busy} onClick={() => void act("resume")}>
               {busy === "resume" ? <Loader2 className="animate-spin" /> : <Play />} Resume
             </Button>
           </AlertDescription>
         </Alert>
       )}
 
-      <section className="space-y-2">
-        <SectionLabel>Details</SectionLabel>
-        <dl className="divide-y divide-chrome overflow-hidden rounded-lg border border-chrome bg-card text-sm">
-          <Row label="Discord channel" value={b.discord_channel_id} display={b.discord_channel_id} />
-          <Row label="Armada channel" value={b.concord_channel_id} display={b.concord_channel_id && short(b.concord_channel_id)} />
-          <Row
-            label="Bridge identity"
-            hint="The bridge's own Armada account. Moderators can look it up by this npub."
-            value={npub}
-            display={npub && short(npub, 14, 8)}
-          />
-          {b.created_at && <Row label="Created" display={new Date(b.created_at).toLocaleString()} />}
-          {b.status_detail && b.status !== "severed" && <Row label="Last status" display={b.status_detail} mono={false} />}
-        </dl>
-      </section>
+      <ListGroup title="Details">
+        <Row label="Discord channel" value={b.discord_channel_id} display={b.discord_channel_id} />
+        <Row label="Armada channel" value={b.concord_channel_id} display={b.concord_channel_id && short(b.concord_channel_id)} />
+        <Row
+          label="Bridge identity"
+          hint="The bridge's own Armada account. Moderators can look it up by this npub."
+          value={npub}
+          display={npub && short(npub, 14, 8)}
+        />
+        {b.created_at && <Row label="Created" display={new Date(b.created_at).toLocaleString()} />}
+        {b.status_detail && b.status !== "severed" && <Row label="Last status" display={b.status_detail} mono={false} />}
+      </ListGroup>
 
-      <section className="space-y-2">
-        <SectionLabel>Manage</SectionLabel>
-        <div className="flex flex-wrap gap-2">
+      {(b.status === "active" || b.community_id) && (
+        <ListGroup title="Manage">
           {b.status === "active" && (
-            <Button variant="secondary" className="clip-corner-lg" disabled={!!busy} onClick={() => void act("pause")}>
-              {busy === "pause" ? <Loader2 className="animate-spin" /> : <Pause />} Pause
-            </Button>
+            <ListRow
+              icon={Pause}
+              tone="warning"
+              label="Pause"
+              description="Nothing is mirrored either way until you resume."
+              disabled={!!busy}
+              onClick={() => void act("pause")}
+            >
+              {busy === "pause" && <Loader2 className="size-4 animate-spin text-muted-foreground" />}
+            </ListRow>
           )}
           {b.community_id && b.discord_guild_id && (
-            <Button asChild variant="secondary" className="clip-corner-lg">
-              <Link to={`/connect?from=${b.bridge_id}`}><Plus /> Manage channels</Link>
-            </Button>
+            <ListRow
+              icon={Settings2}
+              tone="primary"
+              label="Manage channels"
+              description={<>Bridge more of {b.discord_guild_name ?? "the server"}'s channels.</>}
+              to={`/connect?from=${b.bridge_id}`}
+            />
           )}
           {b.community_id && (
-            <Button variant="secondary" className="clip-corner-lg" disabled={!!busy} onClick={() => void rerunHistory()}>
-              {busy === "history" ? <Loader2 className="animate-spin" /> : <History />} Re-run history import
-            </Button>
+            <ListRow
+              icon={History}
+              tone="accent2"
+              label="Re-run history import"
+              description="Copy past Discord messages into Armada again."
+              disabled={!!busy}
+              onClick={() => void rerunHistory()}
+            >
+              {busy === "history" && <Loader2 className="size-4 animate-spin text-muted-foreground" />}
+            </ListRow>
           )}
-        </div>
-      </section>
+        </ListGroup>
+      )}
 
-      <section className="space-y-2">
-        <SectionLabel className="text-destructive/80">Danger zone</SectionLabel>
-        <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/30 bg-destructive/5 p-4">
-          <div className="max-w-md space-y-1">
-            <div className="text-sm font-medium">Unlink this bridge</div>
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              Stops mirroring for good and destroys the bridge's keys. Its bridged identities can't be recovered.
-            </p>
-          </div>
-          <AlertDialog>
-            <AlertDialogTrigger asChild>
-              <Button variant="destructive" className="clip-corner-lg" disabled={!!busy}>
-                {busy === "unlink" ? <Loader2 className="animate-spin" /> : <Unlink />} Unlink
-              </Button>
-            </AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>unlink this bridge?</AlertDialogTitle>
-                <AlertDialogDescription>
-                  #{b.discord_channel_name} and #{b.concord_channel_name} stop mirroring. The bridge's keys are
-                  destroyed, and the bridged identities can't be recovered. Messages already copied stay where they are.
-                </AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>Keep it</AlertDialogCancel>
-                <AlertDialogAction destructive onClick={() => void act("unlink")}>Unlink</AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
-        </div>
-      </section>
+      <ListGroup title={<span className="text-destructive/80">Danger zone</span>}>
+        <ListRow
+          icon={Unlink}
+          tone="destructive"
+          destructive
+          label="Unlink this bridge"
+          description="Stops mirroring for good and destroys the bridge's keys. Its bridged identities can't be recovered."
+          disabled={!!busy}
+          onClick={() => setConfirmUnlink(true)}
+        />
+      </ListGroup>
+      <AlertDialog open={confirmUnlink} onOpenChange={setConfirmUnlink}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>unlink this bridge?</AlertDialogTitle>
+            <AlertDialogDescription>
+              #{b.discord_channel_name} and #{b.concord_channel_name} stop mirroring. The bridge's keys are
+              destroyed, and the bridged identities can't be recovered. Messages already copied stay where they are.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Keep it</AlertDialogCancel>
+            <AlertDialogAction destructive onClick={() => void act("unlink")}>Unlink</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
 
 function Row(props: { label: string; hint?: string; value?: string; display?: ReactNode; mono?: boolean }) {
   return (
-    <div className="flex items-center gap-4 px-4 py-3">
-      <dt className="w-28 shrink-0 sm:w-36 text-muted-foreground" title={props.hint}>{props.label}</dt>
-      <dd className={`min-w-0 flex-1 truncate ${props.mono === false ? "" : "font-mono text-xs"}`}>{props.display ?? "—"}</dd>
+    <div className="flex min-h-[3.25rem] items-center gap-4 py-2 pl-4 pr-2 text-sm">
+      <span className="w-28 shrink-0 text-muted-foreground sm:w-36" title={props.hint}>{props.label}</span>
+      <span className={cn("min-w-0 flex-1 truncate", props.mono !== false && "font-mono text-xs")}>{props.display ?? "—"}</span>
       {props.value && <CopyButton value={props.value} label={`Copy ${props.label.toLowerCase()}`} />}
     </div>
   );
@@ -256,7 +268,7 @@ function AwaitingConfirm({ bridge: b, onActive }: { bridge: BridgeSummary; onAct
 
   if (status === "active") {
     return (
-      <div className="flex items-center gap-3 rounded-lg border border-accent2/40 bg-accent2/5 p-4 text-sm">
+      <div className="flex items-center gap-3 clip-panel bg-accent2/10 p-4 text-sm">
         <Check className="size-5 animate-success-pop text-accent2" />
         Confirmed. Messages now flow both ways.
       </div>
@@ -264,7 +276,7 @@ function AwaitingConfirm({ bridge: b, onActive }: { bridge: BridgeSummary; onAct
   }
 
   return (
-    <div className="animate-pending-glow space-y-4 rounded-lg border border-primary/40 bg-primary/5 p-5">
+    <div className="animate-pending-glow space-y-4 clip-panel bg-primary/[0.08] p-5">
       <div className="flex items-center gap-2">
         <Loader2 className="size-4 animate-spin text-primary" />
         <span className="font-mono text-sm font-bold lowercase tracking-tight text-primary">waiting for armada to confirm</span>
@@ -280,7 +292,7 @@ function AwaitingConfirm({ bridge: b, onActive }: { bridge: BridgeSummary; onAct
           <span className="font-mono text-primary">2</span>
           <span>
             Any member there with <span className="text-foreground">Manage Channels</span> replies with the code from that message:
-            <code className="mt-1.5 block w-fit rounded-chrome border border-dashed border-border bg-chrome-deep px-2.5 py-1 font-mono text-xs text-foreground">
+            <code className="mt-1.5 block w-fit clip-corner bg-chrome-deep px-2.5 py-1 font-mono text-xs text-foreground">
               /bridge confirm &lt;code&gt;
             </code>
           </span>

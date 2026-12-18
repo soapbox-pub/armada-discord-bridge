@@ -2,7 +2,6 @@ import { KeyRound, Loader2, LogIn, Puzzle } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { cn } from "@/lib/utils";
 import type { useNostrLogin } from "./useNostrLogin";
 
 /** The login card (disconnected) or account chip (connected), after armada's LoginDialog. */
@@ -83,7 +82,8 @@ export function NostrLogin(props: { login: ReturnType<typeof useNostrLogin> }) {
               login.setNsec(e.target.value);
               if (login.loginError) login.setLoginError("");
             }}
-            className={cn("h-11 font-mono text-xs", login.loginError && "border-destructive")}
+            aria-invalid={login.loginError ? true : undefined}
+            className="h-11 font-mono text-xs"
           />
           <Button
             type="submit"

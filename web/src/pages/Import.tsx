@@ -5,9 +5,9 @@ import type { NostrEvent } from "nostr-tools/pure";
 
 import { api } from "@/api";
 import type { ImportChannel, ImportPlanView, OwnerSignTemplate } from "@/api";
-import { GuildIcon, SectionLabel } from "@/components/common";
+import { GuildIcon, LIST_CARD, SectionLabel } from "@/components/common";
 import { DiscordMark } from "@/components/brand/marks";
-import { PickRow, WizardShell, WizardStepBody, useFlowNav } from "@/components/WizardShell";
+import { PickList, PickRow, WizardShell, WizardStepBody, useFlowNav } from "@/components/WizardShell";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -172,15 +172,17 @@ function ServerStep() {
       >
         <div className="space-y-3">
           {guilds.length === 0 && <p className="text-sm text-muted-foreground">No servers found where you hold Manage Server.</p>}
-          <div className="space-y-1.5">
-            {guilds.map((g) => (
-              <PickRow key={g.id} selected={draft.guildId === g.id} onClick={() => update({ guildId: g.id })}>
-                <GuildIcon name={g.name} icon={g.icon} />
-                <span className="min-w-0 flex-1 truncate text-sm font-medium">{g.name}</span>
-                {draft.guildId === g.id && <Check className="size-4 shrink-0 text-primary" />}
-              </PickRow>
-            ))}
-          </div>
+          {guilds.length > 0 && (
+            <PickList>
+              {guilds.map((g) => (
+                <PickRow key={g.id} selected={draft.guildId === g.id} onClick={() => update({ guildId: g.id })}>
+                  <GuildIcon name={g.name} icon={g.icon} />
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium">{g.name}</span>
+                  {draft.guildId === g.id && <Check className="size-4 shrink-0 text-primary" />}
+                </PickRow>
+              ))}
+            </PickList>
+          )}
           <Button size="lg" className="w-full clip-corner-lg" disabled={!draft.guildId || busy} onClick={() => void preview()}>
             {busy ? <><Loader2 className="animate-spin" /> Reading the server…</> : "Continue"}
           </Button>
@@ -299,7 +301,7 @@ function ReviewStep() {
       <div className="flex flex-col gap-7">
         <div className="flex flex-col items-center gap-3 text-center">
           {plan.guild.iconUrl ? (
-            <img src={plan.guild.iconUrl} alt="" className="size-14 rounded-2xl" referrerPolicy="no-referrer" />
+            <img src={plan.guild.iconUrl} alt="" className="size-14 clip-corner-lg" referrerPolicy="no-referrer" />
           ) : (
             discordGlyph
           )}
@@ -335,8 +337,8 @@ function ReviewStep() {
             </span>
           }
         >
-          <div className="overflow-hidden rounded-lg bg-secondary/30">
-            <div className="flex items-center gap-2 border-b border-chrome px-3 py-2 text-2xs uppercase tracking-wider text-muted-foreground">
+          <div className={LIST_CARD}>
+            <div className="flex items-center gap-2 px-3 py-2 text-2xs uppercase tracking-wider text-muted-foreground">
               <span className="flex-1">Channel</span>
               <span className="w-12 text-center">Bridge</span>
               <span className="w-12 text-center">History</span>
@@ -403,7 +405,7 @@ function ReviewStep() {
                 <span
                   key={r.discordId}
                   title={r.dropped.length > 0 ? `Loses ${r.dropped.join(", ")}` : undefined}
-                  className="inline-flex items-center gap-1 rounded-chrome bg-secondary/60 px-2 py-1 text-xs"
+                  className="inline-flex items-center gap-1 clip-corner bg-secondary/60 px-2 py-1 text-xs"
                 >
                   {r.name}
                   {r.dropped.length > 0 && <AlertTriangle className="size-3 text-warning/80" />}
@@ -452,7 +454,7 @@ function ReviewStep() {
             )
           }
         >
-          <div className="space-y-1 rounded-lg bg-secondary/30 p-2">
+          <div className="space-y-1 clip-panel bg-chrome p-2">
             {relays.map((r) => (
               <div key={r} className="flex items-center gap-2 px-1">
                 <span className="size-1.5 shrink-0 rounded-full bg-accent2/70" />
@@ -461,7 +463,7 @@ function ReviewStep() {
                   <button
                     type="button"
                     aria-label={`Remove ${r}`}
-                    className="grid size-6 place-items-center rounded text-muted-foreground hover:text-destructive"
+                    className="grid size-6 place-items-center clip-corner text-muted-foreground hover:bg-destructive/10 hover:text-destructive touch:size-9"
                     onClick={() => update({ relays: relays.filter((x) => x !== r) })}
                   >
                     <X className="size-3.5" />
@@ -538,7 +540,7 @@ function Section({ title, hint, action, children }: { title: string; hint?: stri
 function ChannelRow({ channel: c, onToggle }: { channel: ImportChannel; onToggle: (f: "selected" | "bridge" | "history") => void }) {
   const Icon = c.private ? Lock : c.kind === "voice" ? Volume2 : c.kind === "forum" ? MessagesSquare : Hash;
   return (
-    <div className={cn("flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-secondary/50", !c.selected && "opacity-60")}>
+    <div className={cn("flex items-center gap-2 clip-corner px-2 py-1.5 transition-colors hover:bg-accent/40", !c.selected && "opacity-60")}>
       <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
         <Checkbox checked={c.selected} onCheckedChange={() => onToggle("selected")} />
         <Icon className="size-3.5 shrink-0 text-muted-foreground" />

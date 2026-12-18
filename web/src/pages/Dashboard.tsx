@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { api, type BridgeSummary } from "@/api";
-import { ChannelName, StatusPill } from "@/components/common";
+import { ChannelName, GuildIcon, LIST_CARD, ListGroup, ListRow, StatusPill } from "@/components/common";
 import { DiscordMark } from "@/components/brand/marks";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { toast } from "@/components/ui/toaster";
 import { useBridges } from "@/hooks";
-import { cn, errText, plural } from "@/lib/utils";
+import { errText, plural } from "@/lib/utils";
 
 interface Community {
   key: string;
@@ -54,8 +54,8 @@ export function Dashboard() {
   const total = communities?.reduce((n, c) => n + c.bridges.length, 0) ?? 0;
 
   return (
-    <div className="space-y-8">
-      <div className="flex flex-wrap items-end justify-between gap-4">
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4 px-1">
         <div className="space-y-1">
           <h1 className="font-mono text-3xl font-bold lowercase tracking-tight">bridges</h1>
           <p className="text-sm text-muted-foreground">
@@ -67,7 +67,7 @@ export function Dashboard() {
           </p>
         </div>
         {total > 0 && (
-          <Button asChild className="clip-corner-lg">
+          <Button asChild>
             <Link to="/connect"><Plus /> Bridge a server</Link>
           </Button>
         )}
@@ -79,8 +79,7 @@ export function Dashboard() {
         </Alert>
       )}
 
-      <StaffKeysOwed />
-      <AnchorsOwed />
+      <SignaturesOwed />
 
       {communities === null && !error && <DashboardSkeleton />}
 
@@ -91,66 +90,50 @@ export function Dashboard() {
   );
 }
 
-/**
- * Imported communities whose owner never signed for the staff key, each
- * linking to the page that asks for it. Armada can't tell them why it won't
- * let them change a setting: only the portal ever held the key.
- */
-function StaffKeysOwed() {
-  const [owed, setOwed] = useState<Array<{ importId: string; communityName: string }>>([]);
-  useEffect(() => {
-    api<{ imports: Array<{ importId: string; communityName: string }> }>("/api/imports/staff-keys-owed")
-      .then((r) => setOwed(r.imports))
-      .catch(() => undefined);
-  }, []);
-  return (
-    <>
-      {owed.map((o) => (
-        <Alert key={o.importId}>
-          <KeyRound />
-          <AlertDescription className="flex flex-wrap items-center gap-x-3 gap-y-2">
-            <span className="flex-1">
-              To change <span className="font-medium text-foreground">{o.communityName}</span>'s settings in Armada, sign for its staff key.
-            </span>
-            <Button asChild size="sm" className="clip-corner">
-              <Link to={`/imports/${o.importId}`}>Sign for it</Link>
-            </Button>
-          </AlertDescription>
-        </Alert>
-      ))}
-    </>
-  );
+interface Owed {
+  importId: string;
+  communityName: string;
 }
 
 /**
- * Imported communities whose owner never signed their details, each linking
- * to the page that asks for it: until they do, apps that verify an invite
- * against its owner let nobody join through one.
+ * Signatures an imported community's owner still owes, each row opening the
+ * page that asks for them. Yellow, as armada's own Verify invites banner is.
  */
-function AnchorsOwed() {
-  const [owed, setOwed] = useState<Array<{ importId: string; communityName: string }>>([]);
+function SignaturesOwed() {
+  const [staffKeys, setStaffKeys] = useState<Owed[]>([]);
+  const [anchors, setAnchors] = useState<Owed[]>([]);
   useEffect(() => {
-    api<{ imports: Array<{ importId: string; communityName: string }> }>("/api/imports/anchors-owed")
-      .then((r) => setOwed(r.imports))
+    api<{ imports: Owed[] }>("/api/imports/staff-keys-owed")
+      .then((r) => setStaffKeys(r.imports))
+      .catch(() => undefined);
+    api<{ imports: Owed[] }>("/api/imports/anchors-owed")
+      .then((r) => setAnchors(r.imports))
       .catch(() => undefined);
   }, []);
+  if (staffKeys.length === 0 && anchors.length === 0) return null;
   return (
-    <>
-      {owed.map((o) => (
-        <Alert key={o.importId}>
-          <ShieldCheck />
-          <AlertDescription className="flex flex-wrap items-center gap-x-3 gap-y-2">
-            <span className="flex-1">
-              Apps that verify invites, Vector among them, won't let anyone join{" "}
-              <span className="font-medium text-foreground">{o.communityName}</span> until you sign its details.
-            </span>
-            <Button asChild size="sm" className="clip-corner">
-              <Link to={`/imports/${o.importId}`}>Sign them</Link>
-            </Button>
-          </AlertDescription>
-        </Alert>
+    <ListGroup title="Waiting on your signature" cardClassName="bg-warning/10">
+      {anchors.map((o) => (
+        <ListRow
+          key={`anchor-${o.importId}`}
+          to={`/imports/${o.importId}`}
+          icon={ShieldCheck}
+          tone="warning"
+          label={<>Sign {o.communityName}'s details</>}
+          description="Apps that verify invites, Vector among them, won't let anyone join until you do."
+        />
       ))}
-    </>
+      {staffKeys.map((o) => (
+        <ListRow
+          key={`staff-${o.importId}`}
+          to={`/imports/${o.importId}`}
+          icon={KeyRound}
+          tone="warning"
+          label={<>Sign for {o.communityName}'s staff key</>}
+          description="Until you do, Armada won't let you change its settings."
+        />
+      ))}
+    </ListGroup>
   );
 }
 
@@ -199,8 +182,9 @@ function CommunityCard({ community }: { community: Community }) {
   }
 
   return (
-    <section className="overflow-hidden rounded-lg border border-chrome bg-card">
-      <header className="flex items-center gap-3 border-b border-chrome bg-chrome/60 px-4 py-3">
+    <section className={LIST_CARD}>
+      <header className="flex min-h-16 items-center gap-3 py-3 pl-3 pr-2">
+        <GuildIcon name={community.name} className="size-10" />
         <div className="min-w-0 flex-1">
           <h2 className="truncate font-semibold">{community.name}</h2>
           <p className="truncate text-xs text-muted-foreground">
@@ -220,7 +204,7 @@ function CommunityCard({ community }: { community: Community }) {
             </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size="icon" className="size-9 text-muted-foreground hover:text-foreground" aria-label="More">
+                <Button variant="ghost" size="icon" className="text-muted-foreground hover:text-foreground" aria-label="More">
                   <MoreHorizontal />
                 </Button>
               </DropdownMenuTrigger>
@@ -233,13 +217,10 @@ function CommunityCard({ community }: { community: Community }) {
           </>
         )}
       </header>
-      <ul className="divide-y divide-chrome">
-        {community.bridges.map((b) => (
-          <li key={b.bridge_id}>
-            <BridgeRow bridge={b} />
-          </li>
-        ))}
-      </ul>
+      {/* Rows sit directly in the card, so its gaps part them. */}
+      {community.bridges.map((b) => (
+        <BridgeRow key={b.bridge_id} bridge={b} />
+      ))}
     </section>
   );
 }
@@ -249,7 +230,7 @@ function BridgeRow({ bridge: b }: { bridge: BridgeSummary }) {
   return (
     <Link
       to={`/bridges/${b.bridge_id}`}
-      className="gutter-tick group flex items-center gap-3 px-4 py-3 transition-colors hover:bg-secondary/40 focus-visible:bg-secondary/40 focus-visible:outline-none"
+      className="gutter-tick group flex min-h-[3.25rem] items-center gap-3 px-4 py-3 transition-colors hover:bg-accent/40 active:bg-accent/60 focus-visible:bg-accent/40 focus-visible:outline-none touch:min-h-14"
     >
       <div className="flex min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
         <span className="flex min-w-0 items-center gap-1.5 text-sm">
@@ -271,10 +252,16 @@ function BridgeRow({ bridge: b }: { bridge: BridgeSummary }) {
 
 function DashboardSkeleton() {
   return (
-    <div className="overflow-hidden rounded-lg border border-chrome bg-card">
-      <div className="h-[60px] border-b border-chrome bg-chrome/60" />
+    <div className={LIST_CARD}>
+      <div className="flex min-h-16 items-center gap-3 py-3 pl-3 pr-2">
+        <div className="size-10 animate-pulse clip-corner-lg bg-muted" />
+        <div className="space-y-1.5">
+          <div className="h-3.5 w-32 animate-pulse rounded bg-muted" />
+          <div className="h-2.5 w-48 animate-pulse rounded bg-muted" />
+        </div>
+      </div>
       {[0, 1, 2].map((i) => (
-        <div key={i} className={cn("flex items-center gap-3 px-4 py-4", i > 0 && "border-t border-chrome")}>
+        <div key={i} className="flex min-h-[3.25rem] items-center gap-3 px-4 py-3">
           <div className="h-3 w-24 animate-pulse rounded bg-muted" />
           <div className="h-3 w-24 animate-pulse rounded bg-muted" />
           <div className="ml-auto h-3 w-16 animate-pulse rounded bg-muted" />

@@ -1,5 +1,6 @@
 import type { Config } from "tailwindcss";
 import tailwindcssAnimate from "tailwindcss-animate";
+import plugin from "tailwindcss/plugin";
 
 /* Armada's token mapping (armada/tailwind.config.ts), trimmed to what the
    portal uses. Colors resolve against the Corsair variables in index.css. */
@@ -47,9 +48,10 @@ export default {
       keyframes: {
         "accordion-down": { from: { height: "0" }, to: { height: "var(--radix-accordion-content-height)" } },
         "accordion-up": { from: { height: "var(--radix-accordion-content-height)" }, to: { height: "0" } },
+        // Inset, so a clip-path panel doesn't cut it away.
         "pending-glow": {
-          "0%, 100%": { boxShadow: "0 0 0 0 hsl(var(--primary) / 0)" },
-          "50%": { boxShadow: "0 0 8px 2px hsl(var(--primary) / 0.15)" },
+          "0%, 100%": { boxShadow: "inset 0 0 0 0 hsl(var(--primary) / 0)" },
+          "50%": { boxShadow: "inset 0 0 28px 0 hsl(var(--primary) / 0.14)" },
         },
         "success-pop": {
           "0%": { transform: "scale(0.3)", opacity: "0" },
@@ -65,5 +67,10 @@ export default {
       },
     },
   },
-  plugins: [tailwindcssAnimate],
+  plugins: [
+    tailwindcssAnimate,
+    // `touch:` is a coarse primary pointer, as in armada: controls grow to the
+    // 44px touch minimum there without moving the dense mouse layout.
+    plugin(({ addVariant }) => addVariant("touch", "@media (pointer: coarse)")),
+  ],
 } satisfies Config;

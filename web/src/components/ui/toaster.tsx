@@ -58,7 +58,7 @@ export function Toaster() {
           </div>
           <ToastPrimitive.Close
             aria-label="Dismiss"
-            className="absolute right-2 top-2 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus:opacity-100 group-hover:opacity-100"
+            className="absolute right-2 top-2 clip-corner p-1 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus:opacity-100 group-hover:opacity-100"
           >
             <X className="size-4" />
           </ToastPrimitive.Close>

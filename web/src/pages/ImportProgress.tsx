@@ -175,7 +175,7 @@ export function ImportProgress() {
                     Open your community in Armada <ExternalLink className="opacity-60" />
                   </a>
                 </Button>
-                <div className="flex items-center gap-2 rounded-lg bg-secondary/40 py-1 pl-3 pr-1">
+                <div className="flex items-center gap-2 clip-corner-lg bg-foreground/[0.05] py-1 pl-3 pr-1">
                   <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">{status.inviteUrl}</span>
                   <CopyButton value={status.inviteUrl} label="Copy invite link" />
                 </div>
@@ -257,7 +257,7 @@ export function ImportProgress() {
         }
       >
         <div className="space-y-3 text-left">
-          <ol className="space-y-1 rounded-lg bg-secondary/40 p-3">
+          <ol className="space-y-1 clip-panel bg-chrome p-3">
             {stages.map((s) => (
               <Stage key={s.label} {...s} />
             ))}
@@ -321,7 +321,7 @@ function Stage({ state, label, value, progress }: { state: StageState; label: st
 
 function Box({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <div className="space-y-1 rounded-lg bg-secondary/40 p-3">
+    <div className="space-y-1 clip-panel bg-chrome p-3">
       <SectionLabel>{title}</SectionLabel>
       {children}
     </div>
@@ -360,9 +360,10 @@ function OwnerSignaturesCard({ importId, staffKey, anchor, onDone }: { importId:
   }
 
   return (
-    <div className="space-y-3 rounded-lg border border-primary/40 bg-primary/5 p-4">
+    // A status card as armada draws one: a tinted fill and an edge traced round the cut.
+    <div className="space-y-3 clip-hairline-lg p-4 [--edge:var(--warning)/0.35] [--fill:var(--warning)/0.06]">
       <div className="flex items-start gap-3">
-        <KeyRound className="mt-0.5 size-4 shrink-0 text-primary" />
+        <KeyRound className="mt-0.5 size-4 shrink-0 text-warning" />
         <div className="space-y-1">
           <p className="text-sm font-medium">{staffKey && anchor ? "Two more signatures" : "One more signature"}</p>
           {staffKey && <p className="text-xs text-muted-foreground">Until you sign for the community's staff key, Armada won't let you change its settings.</p>}
