@@ -8,6 +8,8 @@
 
 use std::sync::LazyLock;
 
+use nostr::nips::nip19::{FromBech32, Nip19Profile};
+use nostr::prelude::PublicKey;
 use regex::Regex;
 
 use crate::types::DiscordInboundMessage;
@@ -88,13 +90,45 @@ pub fn discord_to_concord(msg: &DiscordInboundMessage) -> String {
     text
 }
 
+static IDENTITY_URI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"nostr:(npub1|nprofile1)([02-9ac-hj-np-z]+)").unwrap());
+
+/// The key a `nostr:npub1…` or `nostr:nprofile1…` mention names, in hex.
+fn mentioned_key(prefix: &str, body: &str) -> Option<String> {
+    let bech = format!("{prefix}{body}");
+    let pk = match prefix {
+        "npub1" => PublicKey::from_bech32(&bech).ok()?,
+        _ => Nip19Profile::from_bech32(&bech).ok()?.public_key,
+    };
+    Some(pk.to_hex())
+}
+
+/// Every identity `content` mentions, in hex, once each, in order.
+pub fn mentioned_pubkeys(content: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for c in IDENTITY_URI.captures_iter(content) {
+        if let Some(pk) = mentioned_key(&c[1], &c[2])
+            && !keys.contains(&pk)
+        {
+            keys.push(pk);
+        }
+    }
+    keys
+}
+
 /// Concord plain text -> Discord: shorten bare nostr: identity URIs (Discord
 /// renders them as dead links otherwise). Event/address URIs stay verbatim so
 /// they remain copyable.
 pub fn concord_to_discord(content: &str) -> String {
-    static RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"nostr:(npub1|nprofile1)([02-9ac-hj-np-z]+)").unwrap());
-    RE.replace_all(content, |c: &regex::Captures| format!("@{}{}…", &c[1], &c[2][..c[2].len().min(8)]))
+    concord_to_discord_naming(content, |_| None)
+}
+
+/// [`concord_to_discord`], naming each mentioned identity as `name` has it
+/// (by its hex key); one it doesn't name is shortened as there.
+pub fn concord_to_discord_naming(content: &str, name: impl Fn(&str) -> Option<String>) -> String {
+    IDENTITY_URI
+        .replace_all(content, |c: &regex::Captures| {
+            mentioned_key(&c[1], &c[2]).and_then(|pk| name(&pk)).unwrap_or_else(|| format!("@{}{}…", &c[1], &c[2][..c[2].len().min(8)]))
+        })
         .into_owned()
 }
 

@@ -60,14 +60,14 @@ pub fn reaction_emoji(content: &str) -> Option<String> {
     Some(c.to_owned())
 }
 
-/// Neutralise Discord markdown in text somebody else wrote, for the one place
-/// bridged text lands in bridge-authored chrome rather than in a puppet's own
-/// message: the reply embed.
+/// Neutralise Discord markdown in text somebody else wrote, for where bridged
+/// text lands in bridge-authored chrome rather than as a message's own text: a
+/// reply's line naming what it answers, and a mentioned member's name.
 ///
 /// Backslash-escaping is what Discord itself honours. `[`/`]`/`(`/`)` are the
 /// pair that matters (link syntax); the emphasis and spoiler marks are included
-/// so a name cannot restyle the sentence around it, and `\` first so the
-/// escapes we add are not themselves escaped away.
+/// so a name cannot restyle the sentence around it, `<` so it cannot form a
+/// mention, and `\` first so the escapes we add are not themselves escaped away.
 pub fn escape_markdown(text: &str) -> String {
     let mut clipped = String::new();
     let mut units = 0;
@@ -85,7 +85,7 @@ pub fn escape_markdown(text: &str) -> String {
     }
     let mut out = String::with_capacity(clipped.len());
     for ch in clipped.chars() {
-        if "\\`*_~|[]()>#-".contains(ch) {
+        if "\\`*_~|[]()<>#-".contains(ch) {
             out.push('\\');
         }
         out.push(ch);

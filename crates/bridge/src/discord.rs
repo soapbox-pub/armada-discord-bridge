@@ -500,6 +500,13 @@ impl WebhookSender for DiscordAdapter {
         Ok(())
     }
 
+    /// Read back the text of a webhook-authored mirror.
+    async fn content(&self, link: &ChannelLink, discord_message_id: &str) -> anyhow::Result<Option<String>> {
+        let webhook = self.webhook_for(&link.discord_channel_id).await?;
+        let response = self.http.webhook_message(webhook.id, &webhook.token, discord_message_id.parse()?).await.map_err(|e| api_error(e, "discord read back"))?;
+        Ok(Some(response.model().await?.content))
+    }
+
     /// React as the bot account (webhooks cannot react). Unicode emoji go
     /// as-is; a custom one arrives as `name:id`.
     async fn react(&self, link: &ChannelLink, discord_message_id: &str, emoji: &str) -> anyhow::Result<()> {

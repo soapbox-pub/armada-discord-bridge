@@ -57,6 +57,13 @@ impl WebhookSender for FakeWebhooks {
         self.typing.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+    async fn content(&self, _: &ChannelLink, id: &str) -> anyhow::Result<Option<String>> {
+        if let Some((_, content)) = self.edited.lock().unwrap().iter().rev().find(|(edited, _)| edited == id) {
+            return Ok(Some(content.clone()));
+        }
+        let index = id.parse::<usize>().ok().and_then(|n| n.checked_sub(9000));
+        Ok(index.and_then(|i| self.sent.lock().unwrap().get(i).map(|m| m.content.clone())))
+    }
 }
 
 /// Blobs by URL; uploads land at `https://blossom.example/<sha256>`.
@@ -780,16 +787,72 @@ async fn discord_reply_to_a_mirrored_armada_message_carries_a_q_tag() {
 }
 
 #[tokio::test]
-async fn concord_reply_renders_an_escaped_jump_link_embed() {
+async fn concord_reply_names_what_it_answers_above_its_text() {
     let h = harness();
     let alice = Keys::generate();
     let original = h.chat(&alice, kinds::MESSAGE, "first", vec![]);
     h.router.on_concord_chat(&original, &h.link).await.unwrap();
     let reply = h.chat(&Keys::generate(), kinds::MESSAGE, "second", vec![s(&["q", original.rumor_id(), "", ""])]);
     h.router.on_concord_chat(&reply, &h.link).await.unwrap();
-    let embed = &h.sent()[1].embeds[0];
-    assert!(embed.contains("https://discord.com/channels/g1/c1/9000"), "{embed}");
-    assert!(embed.starts_with("Replying to nostr:"), "{embed}");
+    // Above the text, as Discord draws a reply, not in an embed below it.
+    let sent = &h.sent()[1];
+    let name = fallback_profile(&alice.public_key().to_hex()).name;
+    assert_eq!(sent.content, format!("{REPLY_LINE}**{name}** · [jump](https://discord.com/channels/g1/c1/9000)\nsecond"));
+    assert!(sent.embeds.is_empty());
+}
+
+#[tokio::test]
+async fn a_reply_to_a_discord_member_names_them_by_their_own_mention() {
+    let h = harness();
+    let rumor_id = h.router.on_discord_message(discord_msg(), &h.link).await.unwrap().unwrap();
+    let puppet = h.puppets.get(USER).unwrap().pk;
+    let reply = h.chat(&Keys::generate(), kinds::MESSAGE, "hi back", vec![s(&["q", &rumor_id, "", &puppet]), s(&["p", &puppet])]);
+    h.router.on_concord_chat(&reply, &h.link).await.unwrap();
+    assert_eq!(h.sent()[0].content, format!("{REPLY_LINE}<@{USER}> · [jump](https://discord.com/channels/g1/c1/111222333)\nhi back"));
+}
+
+#[tokio::test]
+async fn a_reply_with_no_text_is_its_line() {
+    let h = harness();
+    let rumor_id = h.router.on_discord_message(discord_msg(), &h.link).await.unwrap().unwrap();
+    let reply = h.chat(&Keys::generate(), kinds::MESSAGE, "", vec![s(&["q", &rumor_id, "", ""])]);
+    h.router.on_concord_chat(&reply, &h.link).await.unwrap();
+    assert_eq!(h.sent()[0].content, format!("{REPLY_LINE}<@{USER}> · [jump](https://discord.com/channels/g1/c1/111222333)"));
+}
+
+#[tokio::test]
+async fn mentions_name_a_bridged_discord_member_and_an_armada_member() {
+    use crate::relays::RelayLike;
+    use nostr::prelude::*;
+    let h = harness();
+    // The router meets the Discord member's puppet when they post.
+    h.router.on_discord_message(discord_msg(), &h.link).await.unwrap();
+    let puppet = h.puppets.get(USER).unwrap().keys.public_key();
+    // An Armada member named by their profile, which can't restyle or link anything.
+    let bob = Keys::generate();
+    h.relay.publish(&EventBuilder::new(Kind::Metadata, r#"{"name":"Bob [x](y) <@1>"}"#).finalize(&bob).unwrap()).await.unwrap();
+    let stranger = Keys::generate().public_key().to_bech32().unwrap();
+    let text = format!("hey nostr:{} and nostr:{} and nostr:{stranger}", puppet.to_bech32().unwrap(), bob.public_key().to_bech32().unwrap());
+    h.router.on_concord_chat(&h.chat(&Keys::generate(), kinds::MESSAGE, &text, vec![]), &h.link).await.unwrap();
+    let content = &h.sent()[0].content;
+    assert_eq!(content, &format!("hey <@{USER}> and @Bob \\[x\\]\\(y\\) \\<@1\\> and @{}…", &stranger[..13]));
+}
+
+#[tokio::test]
+async fn an_edited_reply_keeps_the_line_naming_what_it_answers() {
+    let h = harness_with(|o, _| o.bridge_edits = true);
+    let original = h.chat(&Keys::generate(), kinds::MESSAGE, "first", vec![]);
+    h.router.on_concord_chat(&original, &h.link).await.unwrap();
+    let bob = Keys::generate();
+    let reply = h.chat(&bob, kinds::MESSAGE, "second", vec![s(&["q", original.rumor_id(), "", ""])]);
+    h.router.on_concord_chat(&reply, &h.link).await.unwrap();
+    h.router.on_concord_chat(&h.chat(&bob, kinds::EDIT, "second, edited", vec![s(&["e", reply.rumor_id()])]), &h.link).await.unwrap();
+    let (id, content) = h.webhooks.edited.lock().unwrap().last().cloned().unwrap();
+    let line = h.sent()[1].content.lines().next().unwrap().to_owned();
+    assert_eq!((id.as_str(), content), ("9001", format!("{line}\nsecond, edited")));
+    // And again, from the edited text.
+    h.router.on_concord_chat(&h.chat(&bob, kinds::EDIT, "third", vec![s(&["e", reply.rumor_id()])]), &h.link).await.unwrap();
+    assert_eq!(h.webhooks.edited.lock().unwrap().last().unwrap().1, format!("{line}\nthird"));
 }
 
 // ── Deletes ─────────────────────────────────────────────────────────────────
@@ -1163,8 +1226,9 @@ async fn flattens_a_thread_reply_with_a_parent_jump_link() {
     let reply = h.chat(&Keys::generate(), kinds::COMMENT, "thread reply", tags);
     assert_eq!(h.router.on_concord_chat(&reply, &h.link).await.unwrap().len(), 1);
     let sent = &h.sent()[1];
-    assert_eq!(sent.content, "thread reply");
-    assert!(sent.embeds[0].contains("/9000"));
+    let (line, text) = sent.content.split_once('\n').unwrap();
+    assert!(line.starts_with(REPLY_LINE) && line.ends_with("(https://discord.com/channels/g1/c1/9000)"), "{line}");
+    assert_eq!(text, "thread reply");
     // Mapped, so reactions and deletes on the comment resolve too.
     assert!(h.rows().iter().any(|r| r.concord_rumor_id == reply.rumor_id()));
 }

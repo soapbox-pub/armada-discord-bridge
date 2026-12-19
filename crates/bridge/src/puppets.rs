@@ -106,6 +106,12 @@ impl PuppetCache {
         self.lock().by_pubkey.contains_key(pk)
     }
 
+    /// The Discord user a puppet key stands for, among puppets seen this
+    /// process lifetime.
+    pub fn discord_user_of(&self, pk: &str) -> Option<String> {
+        self.lock().by_pubkey.get(pk).cloned()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         // The maps are consistent after every statement, so a panic elsewhere
         // cannot leave them half-updated.

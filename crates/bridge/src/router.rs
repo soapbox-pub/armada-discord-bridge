@@ -38,7 +38,7 @@ use crate::profiles::{Profile, ProfileResolver, fallback_profile};
 use crate::auto_role::Admit;
 use crate::puppets::PuppetCache;
 use crate::store::MappingStore;
-use crate::transform::{DISCORD_MAX_CHARS, concord_to_discord, discord_to_concord, split_for_discord, substituted_embed_media};
+use crate::transform::{DISCORD_MAX_CHARS, concord_to_discord_naming, discord_to_concord, mentioned_pubkeys, split_for_discord, substituted_embed_media};
 use crate::types::{
     ChannelLink, DiscordAttachmentIn, DiscordInboundMessage, DiscordMessageDelete, DiscordReaction, DiscordUserRef, EmbedIn,
     MessageMappingRow, Origin, ReactionMappingRow,
@@ -168,6 +168,22 @@ pub trait WebhookSender: Send + Sync {
     async fn unreact(&self, link: &ChannelLink, discord_message_id: &str, emoji: &str) -> anyhow::Result<()>;
     /// Show the bot's typing indicator in the channel (lasts ~10 s on Discord).
     async fn send_typing(&self, link: &ChannelLink) -> anyhow::Result<()>;
+    /// The text a mirror shows now, where it can be read back.
+    async fn content(&self, _link: &ChannelLink, _discord_message_id: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+}
+
+/// How a reply's first line starts: it names the message the reply answers
+/// ([`BridgeRouter::reply_line`]).
+pub const REPLY_LINE: &str = "-# ↪ Replying to ";
+
+/// Mentions named per message, at most: each may be a profile lookup.
+const NAMED_MENTIONS_MAX: usize = 20;
+
+/// `text` on one line, as a Discord subtext line must be.
+fn one_line(text: &str) -> String {
+    text.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect()
 }
 
 /// What identifies our own posts on Discord, for echo suppression. The webhook
@@ -811,7 +827,11 @@ impl BridgeRouter {
 
         let profile = self.author_profile(author).await;
         let (files, urls) = self.files_from_imeta(chat).await;
-        let text = apply_custom_emoji(&concord_to_discord(&strip_attached_urls(chat.content(), &urls)), chat.tags());
+        let names = self.discord_names(chat.content()).await;
+        let mut text = apply_custom_emoji(&concord_to_discord_naming(&strip_attached_urls(chat.content(), &urls), |pk| names.get(pk).cloned()), chat.tags());
+        if let Some(line) = self.reply_line(chat, link).await? {
+            text = if text.is_empty() { line } else { format!("{line}\n{text}") };
+        }
         let mut parts = split_for_discord(&text, DISCORD_MAX_CHARS);
         // Cap the fan-out. Inbound length is bounded only by what NIP-44 can
         // carry (~64 KB), so without this one publish by one member becomes ~33
@@ -835,7 +855,6 @@ impl BridgeRouter {
             }
             last.push_str(&notice);
         }
-        let reply = self.reply_embed(chat, link).await?;
         let mut files = Some(files);
         let mut ids = Vec::new();
         for (index, part) in parts.into_iter().enumerate() {
@@ -843,7 +862,7 @@ impl BridgeRouter {
                 username: profile.name.clone(),
                 avatar_url: profile.avatar_url.clone(),
                 content: part,
-                embeds: if index == 0 { reply.clone().into_iter().collect() } else { vec![] },
+                embeds: vec![],
                 files: files.take().unwrap_or_default(),
             };
             let discord_message_id = self.webhooks.send(link, message).await?;
@@ -955,7 +974,15 @@ impl BridgeRouter {
         if first.origin != Origin::Concord || first.author_ref != chat.author() {
             return Ok(());
         }
-        let parts = split_for_discord(&concord_to_discord(chat.content()), DISCORD_MAX_CHARS);
+        let names = self.discord_names(chat.content()).await;
+        let mut text = concord_to_discord_naming(chat.content(), |pk| names.get(pk).cloned());
+        // A reply keeps the line naming what it answers: an edit's tags don't say.
+        if let Ok(Some(shown)) = self.webhooks.content(link, &first.discord_message_id).await
+            && let Some(line) = shown.lines().next().filter(|l| l.starts_with(REPLY_LINE))
+        {
+            text = if text.is_empty() { line.to_owned() } else { format!("{line}\n{text}") };
+        }
+        let parts = split_for_discord(&text, DISCORD_MAX_CHARS);
         for (i, row) in rows.iter().enumerate() {
             let content = parts.get(i).map(String::as_str).unwrap_or("*(removed by edit)*");
             if let Err(error) = self.webhooks.edit(link, &row.discord_message_id, content).await {
@@ -989,10 +1016,31 @@ impl BridgeRouter {
         Ok(())
     }
 
-    /// The replied-to rumor -> an embed linking the mapped Discord message.
+    /// How Discord names each identity `content` mentions: a bridged Discord
+    /// member by their own mention, which Discord shows by their name (nothing
+    /// pings: `allowed_mentions` is none), an Armada member by the name they go
+    /// by here. One with no name known keeps its short key.
+    async fn discord_names(&self, content: &str) -> HashMap<String, String> {
+        let mut names = HashMap::new();
+        for pk in mentioned_pubkeys(content).into_iter().take(NAMED_MENTIONS_MAX) {
+            if let Some(user) = self.puppets.discord_user_of(&pk).filter(|id| id.bytes().all(|b| b.is_ascii_digit())) {
+                names.insert(pk, format!("<@{user}>"));
+                continue;
+            }
+            let profile = self.author_profile(&pk).await;
+            if profile.name != fallback_profile(&pk).name {
+                names.insert(pk, format!("@{}", one_line(&escape_markdown(&profile.name))));
+            }
+        }
+        names
+    }
+
+    /// The replied-to rumor as a line above the reply, as Discord draws a
+    /// reply: who it answers, and a jump to their message. A webhook can't
+    /// send a native reply, and an embed sits below the text it introduces.
     /// Kind 9 inline replies carry `q`; kind 1111 comments point at their
     /// immediate parent with lowercase `e` (thread root `E` as fallback).
-    async fn reply_embed(&self, chat: &OpenedChat, link: &ChannelLink) -> anyhow::Result<Option<String>> {
+    async fn reply_line(&self, chat: &OpenedChat, link: &ChannelLink) -> anyhow::Result<Option<String>> {
         let mut target = first_tag_value(chat.tags(), "q");
         if target.is_none() && chat.kind() == kinds::COMMENT {
             target = first_tag_value(chat.tags(), "e").or_else(|| first_tag_value(chat.tags(), "E"));
@@ -1001,16 +1049,16 @@ impl BridgeRouter {
         let rows = self.store.by_rumor_id(target).await?;
         let Some(row) = rows.iter().find(|r| r.part_index == 0).or(rows.first()) else { return Ok(None) };
         let url = format!("https://discord.com/channels/{}/{}/{}", link.discord_guild_id, row.discord_channel_id, row.discord_message_id);
-        if row.origin == Origin::Concord {
-            let profile = self.author_profile(&row.author_ref).await;
-            // The name is a kind 0 field, so its author chooses it, and Discord
-            // renders markdown in an embed description. Unescaped, a display
-            // name of `[#general](https://phishing.example)` produced an
-            // arbitrary link inside an embed the BRIDGE authored, borrowing its
-            // apparent authority.
-            return Ok(Some(format!("Replying to {} ([view message]({url}))", escape_markdown(&profile.name))));
-        }
-        Ok(Some(format!("Replying to [this message]({url})")))
+        let who = match row.origin {
+            // Its author's mention: Discord shows their name, and nothing pings.
+            Origin::Discord if !row.author_ref.is_empty() && row.author_ref.bytes().all(|b| b.is_ascii_digit()) => format!("<@{}>", row.author_ref),
+            Origin::Discord => "a message".to_owned(),
+            // A kind 0 field or a Nickname, chosen by its author, in a line the
+            // BRIDGE writes: unescaped, a name of `[#general](https://phishing.example)`
+            // would be a link borrowing its authority.
+            Origin::Concord => format!("**{}**", one_line(&escape_markdown(&self.author_profile(&row.author_ref).await.name))),
+        };
+        Ok(Some(format!("{REPLY_LINE}{who} · [jump]({url})")))
     }
 }
 
