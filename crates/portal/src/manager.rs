@@ -1673,7 +1673,7 @@ impl BridgeManager {
                 Err(error) => {
                     // The bookkeeping is best-effort; the retry is not. A throw
                     // here once killed the process 70 minutes into a boot.
-                    if let Err(bookkeeping) = self.handle_start_failure(&row, &format!("{error:#}"), attempt).await {
+                    if let Err(bookkeeping) = self.handle_start_failure(&row, &start_failure_detail(&error), attempt).await {
                         tracing::error!(bridge = %row.bridge_id, error = %bookkeeping, "could not record start failure; retrying anyway");
                         self.schedule_start_retry(&row.bridge_id, attempt);
                     }
@@ -2013,9 +2013,34 @@ impl DiscordEvents for ManagerEvents {
     }
 }
 
+/// What a failed start tells the bridge's owner on the dashboard. An invite link
+/// that no longer works reaches here only when no community keys were kept from
+/// an earlier start (see `start_inner`): it never will again, so say what to do.
+fn start_failure_detail(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<InviteError>() {
+        Some(why @ (InviteError::Revoked | InviteError::Expired)) => format!(
+            "This bridge can't start: {why}, and it has no community keys saved from an earlier start to go on without it. \
+             Unlink it, then bridge the channel again with a new invite link from the community."
+        ),
+        _ => format!("{error:#}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bridge_whose_invite_was_revoked_is_told_what_to_do() {
+        let revoked = anyhow::Error::new(InviteError::Revoked).context("resolving the invite");
+        let detail = start_failure_detail(&revoked);
+        assert!(detail.starts_with("This bridge can't start: this invite link has been revoked, and it has no community keys"), "{detail}");
+        assert!(detail.contains("with a new invite link"), "{detail}");
+        assert!(start_failure_detail(&anyhow::Error::new(InviteError::Expired)).contains("this invite link has expired"));
+        // Anything else is reported as it was.
+        let other = anyhow::anyhow!("no relay answered").context("community: open, or wait for it");
+        assert_eq!(start_failure_detail(&other), "community: open, or wait for it: no relay answered");
+    }
 
     const SEAL_KEY: &str = "abababababababababababababababababababababababababababababababab";
 
