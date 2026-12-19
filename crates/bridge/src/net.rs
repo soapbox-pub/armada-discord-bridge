@@ -247,9 +247,20 @@ async fn resolve_host(hostname: &str, reach: Reach) -> Option<Vec<IpAddr>> {
 /// Public because relay URLs need the same host test with a different scheme
 /// allow-list (ws/wss rather than http/https) — see the portal's relay guard.
 /// The relay pool takes a URL and does its own connecting, so that caller gets
-/// the verdict rather than the pinned address.
+/// the verdict rather than the pinned address; [`relay_guard`] judges the
+/// addresses the pool then dials.
 pub async fn host_is_public(hostname: &str) -> bool {
     resolve_public_host(hostname).await.is_some()
+}
+
+/// A relay pool's guard ([`relay_pool::Pool::guarded`]), judging the addresses a
+/// connection is about to dial: one of `configured` (the operator's own relays)
+/// goes wherever it resolves, any other only where every address is public. A
+/// relay vetted once by name is resolved again at every connect, so a host whose
+/// DNS answers differently later would otherwise be dialled somewhere never judged.
+pub fn relay_guard(configured: &[String]) -> relay_pool::AddressGuard {
+    let configured: Vec<String> = configured.iter().filter_map(|r| relay_pool::normalize_relay_url(r)).collect();
+    std::sync::Arc::new(move |relay: &str, ips: &[IpAddr]| configured.iter().any(|c| c == relay) || ips.iter().all(|ip| !is_private_ip(*ip)))
 }
 
 /// Parse and vet a URL that came from untrusted input. Errors with a reason
@@ -765,6 +776,19 @@ mod tests {
             error.contains(needle),
             "{error:?} does not mention {needle:?}"
         );
+    }
+
+    #[test]
+    fn the_relay_guard_admits_a_relay_only_where_every_address_is_public_but_the_operators_own() {
+        let guard = relay_guard(&["ws://127.0.0.1:7777".to_owned()]);
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let own = relay_pool::normalize_relay_url("ws://127.0.0.1:7777").unwrap();
+        assert!(guard(&own, &[ip("127.0.0.1")]));
+        assert!(guard("wss://relay.example.com", &[ip("1.1.1.1"), ip("2606:4700::1111")]));
+        // A rebinding: the name vetted earlier now answers privately, wholly or in part.
+        assert!(!guard("wss://relay.example.com", &[ip("10.0.0.5")]));
+        assert!(!guard("wss://relay.example.com", &[ip("1.1.1.1"), ip("169.254.169.254")]));
+        assert!(!guard("wss://relay.example.com", &[ip("64:ff9b::a00:5")]));
     }
 
     #[test]

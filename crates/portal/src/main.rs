@@ -69,6 +69,10 @@ async fn main() -> anyhow::Result<()> {
         Err(error) => tracing::warn!(%error, "could not raise the file descriptor limit"),
     }
     let env = PortalEnv::load()?;
+    // Every relay is judged on the addresses it is dialled at, the operator's own
+    // (the stock relays and IMPORT_DEFAULT_RELAYS) wherever they resolve. Before
+    // the manager, whose hubs are made with it.
+    bridge::relays::guard_relays(bridge::net::relay_guard(&[concord::invite::stock_relays(), env.import_relays.clone()].concat()));
     let pool = bridge::db::connect(&env.database_url, 16)?;
     let applied = bridge::db::migrate(&pool).await.context("migrations")?;
     if !applied.is_empty() {

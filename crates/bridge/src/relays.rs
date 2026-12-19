@@ -33,7 +33,7 @@
 //! that to its consumer, and a relay is not trusted to have done it.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -162,6 +162,18 @@ fn query_label(mode: &str, filters: &[Filter]) -> String {
     format!("{mode} k{kinds} {by}{}", if filters.len() > 1 { format!(" +{}", filters.len() - 1) } else { String::new() })
 }
 
+/// The guard every hub made from then on dials through ([`guard_relays`]).
+static RELAY_GUARD: OnceLock<relay_pool::AddressGuard> = OnceLock::new();
+
+/// Dial every relay, from every hub made from now on, only at addresses `guard`
+/// admits ([`relay_pool::Pool::guarded`]). Set once, at startup, before any hub
+/// is made: the portal dials relays named by whoever pastes an invite.
+pub fn guard_relays(guard: relay_pool::AddressGuard) {
+    if RELAY_GUARD.set(guard).is_err() {
+        tracing::warn!("the relay guard was already set; keeping the first");
+    }
+}
+
 impl Hub {
     /// `auth` is the identity offered first on every challenge; further keys
     /// are added with [`Relays::register_auth_keys`].
@@ -171,7 +183,10 @@ impl Hub {
 
     /// A hub allowing `queries` one-shot queries in flight.
     pub fn with_query_limit(auth: Keys, queries: usize) -> Arc<Hub> {
-        let (pool, rx) = Pool::new(auth);
+        let (pool, rx) = match RELAY_GUARD.get() {
+            Some(guard) => Pool::guarded(auth, guard.clone()),
+            None => Pool::new(auth),
+        };
         let routes: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Event>>>> = Arc::default();
         tokio::spawn(dispatch(rx, Arc::downgrade(&routes)));
         Arc::new(Hub { pool, routes, queries: tokio::sync::Semaphore::new(queries), query_times: Mutex::default() })
