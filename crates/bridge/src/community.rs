@@ -7,10 +7,11 @@
 //! are the hub's, which the portal shares among every community.
 //!
 //! What is NOT shared is key custody. Each bridge keeps its own
-//! [`Membership`]: a private channel's key is vended to one bridge's npub by a
-//! Direct Invite, and that is consent for that bridge only, so pooling learned
-//! keys would let any bridge into the community read a room it was never let
-//! into. The merged REQ only names stream addresses; each arriving wrap is
+//! [`Membership`]: letting the bot into a private channel is consent to mirror
+//! that channel only, so pooling learned keys would let any bridge into the
+//! community read a room it was never let into. Bridges linked since
+//! 2026-12-22 share one bot npub, which can open every key vended to it; each
+//! still keeps only its own channel's (`key_intake::only_for`). The merged REQ only names stream addresses; each arriving wrap is
 //! opened against the view of each bridge that holds that stream, and no
 //! other.
 

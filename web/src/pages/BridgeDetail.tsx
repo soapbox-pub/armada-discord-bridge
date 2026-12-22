@@ -161,7 +161,7 @@ function BridgeView({ bridge: b, reload }: { bridge: BridgeSummary; reload: () =
         <Row label="Armada channel" value={b.concord_channel_id} display={b.concord_channel_id && short(b.concord_channel_id)} />
         <Row
           label="Bridge identity"
-          hint="The bridge's own Armada account. Moderators can look it up by this npub."
+          hint="The bridge's own Armada account, shared by the channels you link to this community. Moderators can look it up by this npub."
           value={npub}
           display={npub && short(npub, 14, 8)}
         />
@@ -213,7 +213,7 @@ function BridgeView({ bridge: b, reload }: { bridge: BridgeSummary; reload: () =
           tone="destructive"
           destructive
           label="Unlink this bridge"
-          description="Stops mirroring for good and destroys the bridge's keys. Its bridged identities can't be recovered."
+          description="Stops mirroring this channel for good. The bridge's bot leaves the community with the last channel that uses it."
           disabled={!!busy}
           onClick={() => setConfirmUnlink(true)}
         />
@@ -223,8 +223,8 @@ function BridgeView({ bridge: b, reload }: { bridge: BridgeSummary; reload: () =
           <AlertDialogHeader>
             <AlertDialogTitle>unlink this bridge?</AlertDialogTitle>
             <AlertDialogDescription>
-              #{b.discord_channel_name} and #{b.concord_channel_name} stop mirroring. The bridge's keys are
-              destroyed, and the bridged identities can't be recovered. Messages already copied stay where they are.
+              #{b.discord_channel_name} and #{b.concord_channel_name} stop mirroring, and this can't be resumed. If no other
+              channel uses the bridge's bot, it leaves the community. Messages already copied stay where they are.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

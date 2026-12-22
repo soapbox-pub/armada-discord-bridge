@@ -272,7 +272,7 @@ struct CommunitySecrets {
 /// tests run without a gateway.
 #[async_trait]
 pub trait BridgeHost: Send + Sync {
-    async fn provision_imported(&self, row: &BridgeRow) -> anyhow::Result<BridgeRow>;
+    async fn provision_imported(&self, row: &BridgeRow, own_bot: bool) -> anyhow::Result<BridgeRow>;
     async fn start_imported(&self, row: &BridgeRow) -> anyhow::Result<()>;
     async fn resync_for(&self, discord_channel_id: &str) -> anyhow::Result<()>;
     fn channel_known(&self, discord_channel_id: &str, concord_channel_id_hex: &str) -> bool;
@@ -281,8 +281,8 @@ pub trait BridgeHost: Send + Sync {
 
 #[async_trait]
 impl BridgeHost for BridgeManager {
-    async fn provision_imported(&self, row: &BridgeRow) -> anyhow::Result<BridgeRow> {
-        BridgeManager::provision_imported(self, row).await
+    async fn provision_imported(&self, row: &BridgeRow, own_bot: bool) -> anyhow::Result<BridgeRow> {
+        BridgeManager::provision_imported(self, row, own_bot).await
     }
     async fn start_imported(&self, row: &BridgeRow) -> anyhow::Result<()> {
         BridgeManager::start_imported(self, row).await
@@ -2147,7 +2147,7 @@ impl Importer {
 
             // Mint the identity first, so a private channel's key can reach it
             // before it boots — key intake happens once, at start.
-            let provisioned = self.host.provision_imported(&bridge).await?;
+            let provisioned = self.host.provision_imported(&bridge, plan.channels[i].is_private() && !plan.checkpoints.ranked).await?;
             if plan.channels[i].is_private() && plan.channels[i].key_sealed.is_some() {
                 let pk = provisioned.primary_pk.clone().context("provisioned bridge has no primary key")?;
                 self.admit_bridge_to_private_channel(community, op, plan, i, &pk).await?;
@@ -2217,7 +2217,7 @@ mod tests {
 
     #[async_trait]
     impl BridgeHost for FakeHost {
-        async fn provision_imported(&self, row: &BridgeRow) -> anyhow::Result<BridgeRow> {
+        async fn provision_imported(&self, row: &BridgeRow, _own_bot: bool) -> anyhow::Result<BridgeRow> {
             let pk = Keys::generate().public_key().to_hex();
             self.pool
                 .get()

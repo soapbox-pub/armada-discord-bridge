@@ -2,7 +2,7 @@
 //! setting per (community, Discord server), the `/bridge role` command that
 //! sets it, and the admitter routers ask to grant it.
 //!
-//! The portal mints an npub per bridged channel, so a community may hold
+//! Channels linked before 2026-12-22 have an npub each, so a community may hold
 //! several bridge identities. Whichever of them holds Manage roles above the
 //! Role signs the Grant; an admin gives that permission to any one of them.
 

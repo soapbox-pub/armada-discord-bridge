@@ -207,6 +207,15 @@ pub async fn intake_access_keys(relays: &dyn RelayLike, identity: &Keys, communi
     KeyIntake { community: next, learned }
 }
 
+/// `taken` with only the Private Channel keys a bridge into `channel_id` may
+/// hold: those it held before, and its own Channel's. Bridges share one bot, so
+/// the bot's deliveries carry keys for Channels other bridges were let into.
+pub fn only_for(held: &Membership, mut taken: Membership, channel_id: &str) -> Membership {
+    let had = |id: &str| held.private_channels.iter().any(|h| h.id.eq_ignore_ascii_case(id));
+    taken.private_channels.retain(|c| c.id.eq_ignore_ascii_case(channel_id) || had(&c.id));
+    taken
+}
+
 /// What following the community's base rotations decided.
 pub struct BaseIntake {
     pub community: Membership,

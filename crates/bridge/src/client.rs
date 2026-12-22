@@ -776,6 +776,18 @@ impl ConcordClient {
         Ok(())
     }
 
+    /// Publish `author`'s Leave, unless they're no member already: one kicked,
+    /// gone or left out by a Refounding has nothing to leave. Returns whether
+    /// it published.
+    pub async fn leave(&self, ms: u64, author: &Keys) -> anyhow::Result<bool> {
+        let pk = author.public_key().to_hex();
+        if matches!(self.member_state(&pk), Some(MemberState::Kick | MemberState::Leave | MemberState::Refounded)) {
+            return Ok(false);
+        }
+        self.publish_guestbook(&concord::guestbook::leave(&pk, ms), author).await?;
+        Ok(true)
+    }
+
     /// Who to tell of each Kick the live Guestbook takes.
     pub fn set_on_kick(&self, handler: KickHandler) {
         *self.on_kick.write().unwrap_or_else(|e| e.into_inner()) = Some(handler);
@@ -1183,7 +1195,7 @@ impl ConcordClient {
                     let intake = crate::key_intake::intake_access_keys(client.relays.as_ref(), &client.primary, &held, &folded).await;
                     if !intake.learned.is_empty() {
                         let ours = intake.learned.contains(&channel);
-                        client.set_community(intake.community);
+                        client.set_community(crate::key_intake::only_for(&held, intake.community, &channel));
                         if ours {
                             tracing::info!(channel = %&channel[..8], "took a new key for the bridged channel while running");
                             on_change();

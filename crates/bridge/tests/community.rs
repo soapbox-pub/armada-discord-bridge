@@ -455,3 +455,28 @@ async fn a_persisted_join_starts_on_a_root_no_owner_anchor_opens_under() {
     let rt = CommunityRuntime::open(forged, Arc::new(w.relay.clone()), None).await.expect("a persisted join opens");
     assert!(rt.folded().is_some());
 }
+
+/// Bridges share a bot, so its deliveries hold keys for every channel it was
+/// let into; a bridge takes only its own.
+#[tokio::test]
+async fn a_shared_bots_other_private_keys_are_not_kept_and_it_leaves_once() {
+    let w = world();
+    let (mine, theirs) = (hex::encode(concord::random32()), hex::encode(concord::random32()));
+    let key = |id: &str| PrivateChannelKey { id: id.into(), key: "ab".repeat(32), epoch: 1, name: String::new(), priors: vec![] };
+    let mut taken = w.community.clone();
+    taken.private_channels = vec![key(&mine), key(&theirs)];
+    let ids = |m: Membership| m.private_channels.into_iter().map(|c| c.id).collect::<Vec<_>>();
+    assert_eq!(ids(bridge::key_intake::only_for(&w.community, taken.clone(), &mine)), std::slice::from_ref(&mine));
+    let mut held = w.community.clone();
+    held.private_channels = vec![key(&theirs)];
+    assert_eq!(ids(bridge::key_intake::only_for(&held, taken, &mine)), [mine, theirs], "what the invite itself carried stays");
+
+    w.channel(concord::random32(), "general", false);
+    let rt = w.open(Arc::default()).await;
+    let bot = Keys::generate();
+    let client = rt.client_for(w.community.clone(), bot.clone());
+    assert!(client.ensure_joined(bridge::client::now_ms(), None).await.unwrap());
+    assert!(client.leave(bridge::client::now_ms() + 1, &bot).await.unwrap());
+    assert!(!client.leave(bridge::client::now_ms() + 2, &bot).await.unwrap(), "already gone");
+    assert!(client.ensure_joined(bridge::client::now_ms() + 3, None).await.unwrap(), "a later link joins again");
+}

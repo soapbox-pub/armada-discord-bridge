@@ -44,6 +44,7 @@ use crate::seal::{seal, unseal};
 
 mod bridged_role;
 mod history_jobs;
+mod identity;
 mod kicked;
 
 /// Every column a bridge row is read with. `bridge_id` is read as text and
@@ -245,7 +246,7 @@ const REFOUNDED_OUT_DETAIL: &str =
 pub struct KickedOut;
 
 const KICKED: &str = "kicked";
-const KICKED_DETAIL: &str = "An Armada moderator removed this bridge from the community. Resume it to have it join again.";
+const KICKED_DETAIL: &str = "An Armada moderator removed this bridge from the community. Resume it to have it join again, with every channel it was mirroring.";
 /// `options` key set by a resume of a bridge paused for a Kick: its next start joins again.
 const REJOIN: &str = "rejoin";
 
@@ -261,9 +262,9 @@ pub fn bridge_commands() -> Vec<BotCommand> {
     vec![
         BotCommand {
             name: "bridge",
-            description: "Manage this channel's Discord bridge. /bridge confirm <code> approves a pending link; /bridge role <name> chooses the Role Discord members are given.",
+            description: "Manage this channel's Discord bridge. /bridge confirm <code> approves a pending link; /bridge role <name> chooses the Role Discord members are given; /bridge unlink stops mirroring this channel.",
             args: vec![
-                BotCommandArg { name: "action", kind: "choice", description: "What to do", required: true, choices: Some(vec!["confirm", "role"]) },
+                BotCommandArg { name: "action", kind: "choice", description: "What to do", required: true, choices: Some(vec!["confirm", "role", "unlink"]) },
                 BotCommandArg {
                     name: "code",
                     kind: "string",
@@ -321,6 +322,8 @@ struct Running {
     key_watch: Mutex<Option<TaskGuard>>,
     /// Judges again what Armada held, as what it's judged by moves.
     rejudge: Mutex<Option<TaskGuard>>,
+    /// When it started, ms: a command dated before was another bridge's.
+    started_ms: u64,
 }
 
 impl Running {
@@ -385,6 +388,11 @@ pub struct BridgeManager {
     history_running: Mutex<std::collections::HashSet<String>>,
     /// Boots in progress, and the catch-ups their starts deferred.
     catch_ups: Mutex<(usize, Vec<DeferredCatchUp>)>,
+    /// Bots whose profile, inbox list and commands went out this run.
+    announced: Mutex<std::collections::HashSet<String>>,
+    /// Held while a link takes its pairing's bot and while an unlink lets one
+    /// go, so a link is never handed a bot that is leaving.
+    identities: tokio::sync::Mutex<()>,
     /// Gives puppets the bridged Role (`/bridge role`) for every router.
     admitter: Arc<bridged_role::RoleAdmitter>,
 }
@@ -415,6 +423,8 @@ impl BridgeManager {
             discord_calls: DiscordCalls::default(),
             history_running: Mutex::default(),
             catch_ups: Mutex::default(),
+            announced: Mutex::default(),
+            identities: tokio::sync::Mutex::default(),
             admitter: Arc::new(bridged_role::RoleAdmitter::new(me.clone())),
         })
     }
@@ -752,22 +762,34 @@ impl BridgeManager {
         Ok(row.get(0))
     }
 
-    /// Mint a bridge's identity and move it to `status`, WITHOUT starting it.
-    async fn provision(&self, row: &BridgeRow, status: &str, confirm_code: Option<String>) -> anyhow::Result<BridgeRow> {
+    /// Give a bridge its bot and move it to `status`, WITHOUT starting it. The
+    /// bot is its pairing's (`shared_primary`), or with `own_bot` one minted
+    /// for this bridge alone.
+    async fn provision(&self, row: &BridgeRow, status: &str, confirm_code: Option<String>, own_bot: bool) -> anyhow::Result<BridgeRow> {
         let (Some(community_id), Some(guild_id)) = (&row.community_id, &row.discord_guild_id) else {
             bail!("bridge must be linked (community + guild) before activation");
         };
-        let primary = Keys::generate();
+        let _identities = self.identities.lock().await;
+        // First: it makes the pairing's row the bot is kept on.
         let master = self.shared_master_secret(community_id, guild_id).await?;
-        let primary_sealed = seal(&self.env.seal_key_hex, &primary.secret_key().to_secret_hex())?;
+        let (primary_sealed, primary_pk) = if own_bot {
+            let primary = Keys::generate();
+            (seal(&self.env.seal_key_hex, &primary.secret_key().to_secret_hex())?, primary.public_key().to_hex())
+        } else {
+            self.shared_primary(community_id, guild_id).await?
+        };
+        // Linking a channel is asking for its bot, so one kicked earlier joins
+        // again (as a newly minted one always did); the link's own confirm is
+        // where Armada's moderators refuse it.
         self.pool
             .get()
             .await?
             .execute(
                 "UPDATE bridges SET master_secret_sealed = $2, primary_sk_sealed = $3, primary_pk = $4,
-                   confirm_code = coalesce($5, confirm_code), status = $6, status_detail = NULL, updated_at = now()
+                   confirm_code = coalesce($5, confirm_code), status = $6, status_detail = NULL,
+                   options = options || jsonb_build_object($7::text, true), updated_at = now()
                  WHERE bridge_id = ($1::text)::uuid",
-                &[&row.bridge_id, &master, &primary_sealed, &primary.public_key().to_hex(), &confirm_code, &status],
+                &[&row.bridge_id, &master, &primary_sealed, &primary_pk, &confirm_code, &status, &REJOIN],
             )
             .await?;
         bridge_by_id(&self.pool, &row.bridge_id).await?.context("bridge vanished during activation")
@@ -775,7 +797,7 @@ impl BridgeManager {
 
     /// Mint per-bridge secrets and move draft -> pending_confirm.
     pub async fn activate(&self, row: &BridgeRow) -> anyhow::Result<()> {
-        let fresh = self.provision(row, "pending_confirm", Some(random_hex(4))).await?;
+        let fresh = self.provision(row, "pending_confirm", Some(random_hex(4)), false).await?;
         self.start(&fresh).await
     }
 
@@ -794,8 +816,8 @@ impl BridgeManager {
         let mut provisioned = Vec::with_capacity(rows.len());
         for row in rows {
             provisioned.push(match code {
-                Some(code) => self.provision(row, "pending_confirm", Some(code.to_owned())).await?,
-                None => self.provision(row, "active", None).await?,
+                Some(code) => self.provision(row, "pending_confirm", Some(code.to_owned()), false).await?,
+                None => self.provision(row, "active", None, false).await?,
             });
         }
         let me = self.arc();
@@ -824,8 +846,12 @@ impl BridgeManager {
     ///
     /// Split from starting because a private channel's key has to reach this
     /// npub before the bridge boots: `start` takes key delivery once, at boot.
-    pub async fn provision_imported(&self, row: &BridgeRow) -> anyhow::Result<BridgeRow> {
-        self.provision(row, "active", None).await
+    ///
+    /// `own_bot` for a private channel on the legacy Roster: it is let in by a
+    /// Grant, of which a member has one, written blind as its first edition, so
+    /// a second private channel's would contest the first's.
+    pub async fn provision_imported(&self, row: &BridgeRow, own_bot: bool) -> anyhow::Result<BridgeRow> {
+        self.provision(row, "active", None, own_bot).await
     }
 
     /// Start an already-provisioned bridge. Safe to retry: `start` is idempotent.
@@ -916,7 +942,9 @@ impl BridgeManager {
         })
         .await?;
         // This bridge's keys only: see bridge::community on why they are never pooled.
-        let client = community.runtime.client_for(intake.community, primary.clone());
+        let channel_id = row.concord_channel_id.as_deref().context("bridge has no concord channel")?;
+        let own = bridge::key_intake::only_for(&membership, intake.community, channel_id);
+        let client = community.runtime.client_for(own, primary.clone());
         // A moderator's Kick stands until the bridge is let back in, which
         // only its operator's resume does (CORD-02 §5).
         let rejoin = row.options.get(REJOIN).and_then(Value::as_bool) == Some(true);
@@ -934,7 +962,6 @@ impl BridgeManager {
                 .await?;
         }
 
-        let channel_id = row.concord_channel_id.as_deref().context("bridge has no concord channel")?;
         // The shared fold is live, but only as live as the last edition to
         // arrive: an import publishes a channel and starts its bridge moments
         // later. A miss earns one fresh fold (shared with the community) first.
@@ -996,7 +1023,9 @@ impl BridgeManager {
         // (so the next key handoff reaches relays we watch), the bot profile,
         // and the command manifest. Awaited in sequence they cost up to four
         // publish timeouts with routing unattached, so they run on their own.
+        // All but the join are the bot's, not the channel's: once a run.
         {
+            let me = self.arc();
             let client = client.clone();
             let relays_list = membership.relays.clone();
             let picture = adapter.as_ref().and_then(|a| a.bot_avatar_url());
@@ -1011,12 +1040,22 @@ impl BridgeManager {
                     profile["picture"] = json!(p);
                 }
                 let commands = bridge_commands();
-                let _ = tokio::join!(
-                    client.ensure_joined(now_ms(), None),
-                    client.publish_dm_relays(&primary, &relays_list),
-                    client.publish_profile(&primary, &profile),
-                    client.publish_manifest(&commands),
-                );
+                let pk = client.primary_pk();
+                let announce = async {
+                    if !me.claim_announcement(&pk) {
+                        return;
+                    }
+                    let (a, b, c) = tokio::join!(
+                        client.publish_dm_relays(&primary, &relays_list),
+                        client.publish_profile(&primary, &profile),
+                        client.publish_manifest(&commands),
+                    );
+                    // Its next bridge to start tries again.
+                    if a.and(b).and(c).is_err() {
+                        lock(&me.announced).remove(&pk);
+                    }
+                };
+                let _ = tokio::join!(client.ensure_joined(now_ms(), None), announce);
             });
         }
 
@@ -1040,6 +1079,7 @@ impl BridgeManager {
             attachment: Mutex::new(None),
             key_watch: Mutex::new(None),
             rejudge: Mutex::new(None),
+            started_ms: now_ms(),
         });
         self.attach_chat(&rb, &channel);
 
@@ -1453,7 +1493,7 @@ impl BridgeManager {
             }
             return Ok(());
         }
-        if self.on_role_command(rb, &chat).await {
+        if self.on_role_command(rb, &chat).await || self.on_unlink_command(rb, &chat).await {
             return Ok(());
         }
         let Some(router) = rb.router() else { return Ok(()) };
@@ -1569,7 +1609,11 @@ impl BridgeManager {
 
     pub async fn stop(&self, bridge_id: &str, status: &str, detail: Option<&str>) -> anyhow::Result<()> {
         self.cancel_start_retry(bridge_id);
-        if let Some(rb) = lock(&self.running).remove(bridge_id) {
+        // Read before the keys are cleared below: its bot may have to leave.
+        let unlinked = if status == "unlinked" { bridge_by_id(&self.pool, bridge_id).await? } else { None };
+        let stopped = lock(&self.running).remove(bridge_id);
+        let client = stopped.as_ref().map(|rb| rb.client.clone());
+        if let Some(rb) = stopped {
             rb.halt();
             let mut by_channel = lock(&self.by_discord_channel);
             if by_channel.get(&rb.link.discord_channel_id) == Some(&rb.id) {
@@ -1593,11 +1637,46 @@ impl BridgeManager {
             )
             .await?;
         }
+        drop(db);
+        if let Some(row) = unlinked
+            && let Some(keys) = self.release_identity(&row).await?
+        {
+            let me = self.arc();
+            tokio::spawn(me.leave_community(row, client, keys));
+        }
         Ok(())
     }
 
+    /// Resume a bridge. One paused for a Kick brings back every bridge that
+    /// Kick paused: the bot they share is let back in, or it isn't.
     pub async fn resume(&self, bridge_id: &str) -> anyhow::Result<()> {
         let row = bridge_by_id(&self.pool, bridge_id).await?.context("no such bridge")?;
+        let kicked = row.status == "paused" && row.options.get(PAUSED_FOR).and_then(Value::as_str) == Some(KICKED);
+        let others = if kicked && row.primary_pk.is_some() { self.kicked_with(&row).await? } else { vec![] };
+        let first = self.mark_resumed(&row).await?;
+        let mut rest = Vec::with_capacity(others.len());
+        for other in &others {
+            match self.mark_resumed(other).await {
+                Ok(fresh) => rest.push(fresh),
+                // Its channel was linked anew meanwhile, which keeps it.
+                Err(error) => tracing::warn!(bridge = %other.bridge_id, error = %format!("{error:#}"), "not resumed with the bridge it shares a bot with"),
+            }
+        }
+        self.start_tracked(first, 0).await;
+        if !rest.is_empty() {
+            let me = self.arc();
+            tokio::spawn(async move {
+                for row in rest {
+                    me.start_tracked(row, 0).await;
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Move a stopped bridge back to the status it resumes to, not started.
+    async fn mark_resumed(&self, row: &BridgeRow) -> anyhow::Result<BridgeRow> {
+        let bridge_id = &row.bridge_id;
         // A pause the portal made records what it paused, so a pending link
         // stays pending (still owed its in-channel confirm) when resumed by hand.
         let resume_to = row.options.get(RESUME_TO).and_then(Value::as_str);
@@ -1624,9 +1703,7 @@ impl BridgeManager {
                 &[&bridge_id, &next, &rejoin, &REJOIN],
             )
             .await?;
-        let fresh = bridge_by_id(&self.pool, bridge_id).await?.context("no such bridge")?;
-        self.start_tracked(fresh, 0).await;
-        Ok(())
+        bridge_by_id(&self.pool, bridge_id).await?.context("no such bridge")
     }
 
     /// `start` with failure treated as transient rather than terminal. A start
@@ -1926,7 +2003,7 @@ impl BridgeManager {
     }
 
     fn help_text() -> &'static str {
-        "Commands (Armada side): /bridge confirm <code> approves a pending bridge link; /bridge role [<name> | off | auto] chooses the Role Discord members are given."
+        "Commands (Armada side): /bridge confirm <code> approves a pending bridge link; /bridge role [<name> | off | auto] chooses the Role Discord members are given; /bridge unlink stops mirroring the channel."
     }
 
     /// Any `/command` posted in a bridged channel is answered, never silently
@@ -2160,6 +2237,82 @@ mod tests {
         assert!(status_of(&pool, &by_hand).await.1.get(REJOIN).is_none());
 
         pool.get().await.unwrap().execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
+    }
+
+    async fn link(pool: &Pool, guild: &str, channel: &str, community: &str) -> BridgeRow {
+        let id = insert_bridge(pool, guild, channel, "draft").await;
+        pool.get().await.unwrap().execute("UPDATE bridges SET community_id = $2 WHERE bridge_id::text = $1", &[&id, &community]).await.unwrap();
+        bridge_by_id(pool, &id).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_servers_channels_share_one_bot_let_go_with_the_last_of_them() {
+        let Some(pool) = test_pool().await else { return };
+        let mgr = BridgeManager::new(pool.clone(), env());
+        let guild = format!("4{}", std::process::id());
+        let community = format!("test-shared-bot-{guild}");
+        let ch = |n: u32| format!("{guild}{n}");
+        let (a, b) = (link(&pool, &guild, &ch(1), &community).await, link(&pool, &guild, &ch(2), &community).await);
+        let (a, b) = tokio::join!(mgr.provision(&a, "active", None, false), mgr.provision(&b, "pending_confirm", None, false));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.primary_pk, b.primary_pk, "raced links settle on one bot");
+        assert_eq!(a.options[REJOIN], Value::Bool(true), "a bot kicked earlier joins again for a new link");
+        let key = |r: &BridgeRow| Keys::parse(&unseal(SEAL_KEY, r.primary_sk_sealed.as_deref().unwrap()).unwrap()).unwrap().public_key().to_hex();
+        assert_eq!(Some(key(&a)), a.primary_pk);
+        let own = link(&pool, &guild, &ch(3), &community).await;
+        let own = mgr.provision(&own, "active", None, true).await.unwrap();
+        assert_ne!(own.primary_pk, a.primary_pk);
+
+        // A paused bridge still needs the bot; only the last one gone frees it.
+        let unlink = async |r: &BridgeRow| {
+            pool.get().await.unwrap().execute("UPDATE bridges SET status = 'unlinked' WHERE bridge_id::text = $1", &[&r.bridge_id]).await.unwrap();
+            mgr.release_identity(r).await.unwrap().map(|k| k.public_key().to_hex())
+        };
+        pool.get().await.unwrap().execute("UPDATE bridges SET status = 'paused' WHERE bridge_id::text = $1", &[&b.bridge_id]).await.unwrap();
+        assert_eq!(unlink(&a).await, None);
+        assert_eq!(unlink(&own).await, own.primary_pk, "a bot of its own goes with its one channel");
+        assert_eq!(unlink(&b).await, b.primary_pk);
+        let again = link(&pool, &guild, &ch(1), &community).await;
+        assert_ne!(mgr.provision(&again, "active", None, false).await.unwrap().primary_pk, a.primary_pk, "a new link mints a new bot");
+
+        let db = pool.get().await.unwrap();
+        db.execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
+        db.execute("DELETE FROM guild_community_secrets WHERE community_id = $1", &[&community]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resuming_a_kicked_bridge_resumes_every_bridge_its_bot_was_kicked_from() {
+        let Some(pool) = test_pool().await else { return };
+        let mgr = BridgeManager::new(pool.clone(), env());
+        let guild = format!("3{}", std::process::id());
+        let community = format!("test-kicked-together-{guild}");
+        let mut ids = Vec::new();
+        for n in 1..=4 {
+            let row = link(&pool, &guild, &format!("{guild}{n}"), &community).await;
+            ids.push(mgr.provision(&row, "active", None, false).await.unwrap().bridge_id);
+        }
+        // The last was paused by its operator, not by the Kick.
+        mgr.stop(&ids[3], "paused", None).await.unwrap();
+        for id in &ids[..3] {
+            mgr.pause_kicked(id).await.unwrap();
+        }
+        // Meanwhile the third's Discord channel was linked anew.
+        insert_bridge(&pool, &guild, &format!("{guild}3"), "active").await;
+
+        mgr.resume(&ids[0]).await.unwrap();
+        for id in &ids[..2] {
+            let (status, options) = status_of(&pool, id).await;
+            assert_eq!((status.as_str(), options.get(REJOIN)), ("active", Some(&Value::Bool(true))));
+        }
+        assert_eq!(status_of(&pool, &ids[2]).await.0, "paused", "the newer link keeps the channel");
+        assert_eq!(status_of(&pool, &ids[3]).await.0, "paused");
+
+        for id in &ids {
+            mgr.cancel_start_retry(id);
+        }
+        let db = pool.get().await.unwrap();
+        db.execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
+        db.execute("DELETE FROM guild_community_secrets WHERE community_id = $1", &[&community]).await.unwrap();
     }
 
     #[tokio::test]

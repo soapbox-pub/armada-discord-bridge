@@ -44,13 +44,19 @@ never bridged without its community's consent.
   takes the writer key Armada's writer duty delivers and posts, reacts and
   deletes at the writer address, Locked channels included. Until then their
   messages stay on Discord, which the channel is told once.
+- **One bot per community** — every channel linked between a Discord server and
+  a community shares one bridge npub, which leaves when the last of them is
+  unlinked. `/bridge unlink` in a bridged Armada channel, from someone holding
+  Manage Channels, unlinks that channel alone; a Kick of the bot pauses all of
+  them, and resuming any brings back all. Channels linked before 2026-12-22
+  keep the npub each was given.
 - **A Role for Discord members** — as a verification bot does on Discord, the
   bridge can give each Discord member a Role on Armada when their post needs
   one: a Community that approves members before they post, or a Channel open
   only to a Role, can then let in a "Discord" (or "Bridged") Role like anyone
   else. `/bridge role <name>` in a bridged Armada channel picks it per
   (community, Discord server); `off` gives none; unset, a plain Role named
-  "Discord", else "Bridged", is used. One of the community's bridge npubs needs
+  "Discord", else "Bridged", is used. The bridge's bot needs
   a Role with Manage roles ranked above it, and it only hands out plain Roles.
   Where approval to post is on, a member's writer key still comes from a
   moderator's Armada app, as for everyone.
