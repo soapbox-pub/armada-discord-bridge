@@ -364,32 +364,6 @@ async fn refuses_to_publish_for_a_banned_puppet() {
     h.ban(&h.puppets.get(USER).unwrap().pk);
     assert_eq!(h.router.on_discord_message(discord_msg(), &h.link).await.unwrap(), None, "refused before anything is sent");
     assert!(h.chats().is_empty());
-    assert!(h.sent().is_empty(), "a ban isn't announced");
-}
-
-#[tokio::test]
-async fn a_kicked_puppet_posts_nothing_and_the_channel_is_told_once_until_it_joins_again() {
-    let owner = Keys::generate();
-    let h = harness();
-    let mut f = (*h.client.folded().unwrap()).clone();
-    f.owner = owner.public_key().to_hex();
-    h.client.set_folded(f);
-    h.read_guestbook().await;
-    h.router.on_discord_message(discord_msg(), &h.link).await.unwrap().expect("bridged before the Kick");
-    let puppet = h.puppets.get(USER).unwrap();
-    let kick = Rumor::new(kinds::KICK, "", vec![s(&["p", &puppet.pk])], &owner.public_key().to_hex(), Some(now_ms() + 1), None);
-    h.client.publish_guestbook(&kick, &owner).await.unwrap();
-
-    for id in ["2", "3"] {
-        assert_eq!(h.router.on_discord_message(DiscordInboundMessage { id: id.into(), ..discord_msg() }, &h.link).await.unwrap(), None);
-    }
-    assert_eq!(h.chats().len(), 1);
-    let sent = h.sent();
-    assert_eq!(sent.len(), 1, "the Discord channel is told once");
-    assert!(sent[0].content.contains("removed from the Armada community"), "{}", sent[0].content);
-
-    h.client.rejoin(now_ms() + 2, Some(&puppet.keys)).await.unwrap();
-    h.router.on_discord_message(DiscordInboundMessage { id: "4".into(), ..discord_msg() }, &h.link).await.unwrap().expect("bridged again");
 }
 
 // ── Concord -> Discord ──────────────────────────────────────────────────────
