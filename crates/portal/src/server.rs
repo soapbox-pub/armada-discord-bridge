@@ -1202,6 +1202,32 @@ async fn bridge_unlink(State(st): State<AppState>, headers: HeaderMap, Path(id):
     bridge_lifecycle(st, headers, id, "unlink").await
 }
 
+/// The bridge's Discord members a moderator kicked on Armada.
+async fn bridge_kicked(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Res {
+    let session = session_or_401!(st, headers);
+    let Some(row) = owned_bridge(&st, &id, &session.user.id).await? else { return Ok(err(StatusCode::NOT_FOUND, "not found")) };
+    Ok(Json(json!({ "members": st.manager.kicked_members(&row.bridge_id).await? })).into_response())
+}
+
+/// Let the named ones back in.
+async fn bridge_readmit(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, body: Option<Json<Value>>) -> Res {
+    let session = session_or_401!(st, headers);
+    let Some(row) = owned_bridge(&st, &id, &session.user.id).await? else { return Ok(err(StatusCode::NOT_FOUND, "not found")) };
+    let ids: Vec<String> = body
+        .as_ref()
+        .and_then(|b| b.get("discordUserIds"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Ok(err(StatusCode::BAD_REQUEST, "name the Discord members to let back in"));
+    }
+    if !st.manager.is_live(&row.bridge_id) {
+        return Ok(err(StatusCode::CONFLICT, "the bridge isn't running"));
+    }
+    Ok(Json(json!({ "readmitted": st.manager.readmit(&row.bridge_id, &ids).await? })).into_response())
+}
+
 /// Poll-based status stream for the confirm screen.
 async fn bridge_events(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Res {
     let session = session_or_401!(st, headers);
@@ -1286,6 +1312,8 @@ pub fn app(st: AppState, web_dir: &str) -> anyhow::Result<Router> {
         .route("/bridges/{id}/pause", post(bridge_pause))
         .route("/bridges/{id}/resume", post(bridge_resume))
         .route("/bridges/{id}/unlink", post(bridge_unlink))
+        .route("/bridges/{id}/kicked", get(bridge_kicked))
+        .route("/bridges/{id}/readmit", post(bridge_readmit))
         .route("/bridges/{id}/events", get(bridge_events))
         // Innermost first: the origin guard's 403 still gets CORS's no-store and Vary.
         .layer(middleware::from_fn_with_state(policy.clone(), origin_guard))

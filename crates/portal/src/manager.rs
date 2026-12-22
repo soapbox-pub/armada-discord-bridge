@@ -44,6 +44,7 @@ use crate::seal::{seal, unseal};
 
 mod bridged_role;
 mod history_jobs;
+mod kicked;
 
 /// Every column a bridge row is read with. `bridge_id` is read as text and
 /// compared as `($1::text)::uuid`, so no uuid type crosses the driver.

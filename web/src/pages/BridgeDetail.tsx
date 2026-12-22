@@ -154,6 +154,8 @@ function BridgeView({ bridge: b, reload }: { bridge: BridgeSummary; reload: () =
         </Alert>
       )}
 
+      {b.status === "active" && b.live && <KickedMembers bridgeId={b.bridge_id} />}
+
       <ListGroup title="Details">
         <Row label="Discord channel" value={b.discord_channel_id} display={b.discord_channel_id} />
         <Row label="Armada channel" value={b.concord_channel_id} display={b.concord_channel_id && short(b.concord_channel_id)} />
@@ -232,6 +234,69 @@ function BridgeView({ bridge: b, reload }: { bridge: BridgeSummary; reload: () =
         </AlertDialogContent>
       </AlertDialog>
     </div>
+  );
+}
+
+interface KickedMember {
+  id: string;
+  name: string | null;
+}
+
+/** Discord members a moderator kicked on Armada: their posts stop there until they're let back in. */
+function KickedMembers({ bridgeId }: { bridgeId: string }) {
+  const [members, setMembers] = useState<KickedMember[]>([]);
+  const [busy, setBusy] = useState("");
+
+  useEffect(() => {
+    let stale = false;
+    // Extra to the page: a failed read shows nothing rather than an error.
+    api<{ members: KickedMember[] }>(`/api/bridges/${bridgeId}/kicked`)
+      .then((r) => !stale && setMembers(r.members))
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [bridgeId]);
+
+  async function readmit(ids: string[], key: string) {
+    setBusy(key);
+    try {
+      await api(`/api/bridges/${bridgeId}/readmit`, { method: "POST", body: JSON.stringify({ discordUserIds: ids }) });
+      setMembers((all) => all.filter((m) => !ids.includes(m.id)));
+      toast({ title: "Let back in", description: "Their new Discord messages reach Armada again." });
+    } catch (e) {
+      toast({ title: "Couldn't let them back in", description: errText(e), variant: "destructive" });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  if (members.length === 0) return null;
+  return (
+    <Alert>
+      <AlertTitle>Some Discord members were removed on Armada</AlertTitle>
+      <AlertDescription className="space-y-3">
+        <p className="text-muted-foreground">
+          An Armada moderator kicked them, so their Discord messages don't reach Armada from any channel you've bridged there.
+          Letting someone back in covers all of those channels.
+        </p>
+        <ul className="space-y-1">
+          {members.map((m) => (
+            <li key={m.id} className="flex items-center justify-between gap-3">
+              <span className="min-w-0 truncate">{m.name ?? m.id}</span>
+              <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => void readmit([m.id], m.id)}>
+                {busy === m.id && <Loader2 className="animate-spin" />} Let back in
+              </Button>
+            </li>
+          ))}
+        </ul>
+        {members.length > 1 && (
+          <Button size="sm" disabled={!!busy} onClick={() => void readmit(members.map((m) => m.id), "all")}>
+            {busy === "all" && <Loader2 className="animate-spin" />} Let all {members.length} back in
+          </Button>
+        )}
+      </AlertDescription>
+    </Alert>
   );
 }
 

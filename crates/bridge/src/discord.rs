@@ -335,6 +335,13 @@ impl DiscordAdapter {
         Ok(())
     }
 
+    /// A Discord user's display name, whether or not they're still in a server
+    /// the bot is in.
+    pub async fn user_name(&self, user_id: &str) -> anyhow::Result<String> {
+        let user = self.http.user(user_id.parse()?).await.map_err(|e| api_error(e, "discord user fetch"))?.model().await?;
+        Ok(user.global_name.unwrap_or(user.name))
+    }
+
     /// Display name of a guild text channel (dashboard labels).
     pub async fn channel_name(&self, channel_id: &str) -> anyhow::Result<String> {
         let channel = self
