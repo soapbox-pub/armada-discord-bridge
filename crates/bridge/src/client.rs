@@ -85,15 +85,17 @@ pub struct PostRefused {
     /// Role that posts here (approval to post), or hold one and their writer
     /// key hasn't been delivered yet.
     pub awaiting: bool,
+    /// A moderator kicked this member, which stands until they're let back in.
+    pub kicked: bool,
 }
 
 impl PostRefused {
     fn channel(reason: &'static str) -> PostRefused {
-        PostRefused { reason, channel_wide: true, awaiting: false }
+        PostRefused { reason, channel_wide: true, awaiting: false, kicked: false }
     }
 
     fn awaiting(reason: &'static str) -> PostRefused {
-        PostRefused { reason, channel_wide: false, awaiting: true }
+        PostRefused { reason, channel_wide: false, awaiting: true, kicked: false }
     }
 }
 
@@ -791,12 +793,12 @@ impl ConcordClient {
         let f = self.folded()?;
         let pk = author.public_key().to_hex();
         if f.banned.contains(&pk) {
-            return Some(PostRefused { reason: "this member is banned from the Armada community", channel_wide: false, awaiting: false });
+            return Some(PostRefused { reason: "this member is banned from the Armada community", channel_wide: false, awaiting: false, kicked: false });
         }
         // A Kick stands until they're let back in: their puppet isn't joined
         // again, and what it would post isn't sent.
         if self.member_state(&pk) == Some(MemberState::Kick) {
-            return Some(PostRefused { reason: "an Armada moderator removed this member from the community", channel_wide: false, awaiting: false });
+            return Some(PostRefused { reason: "an Armada moderator removed this member from the community", channel_wide: false, awaiting: false, kicked: true });
         }
         let ledger = f.restricting_ledger(&channel.id_hex);
         // A writer posts at the writer address; the owner and a manager's posts
@@ -815,7 +817,7 @@ impl ConcordClient {
         // checks below ran only for kinds riding the writer address, so outside
         // a Locked Channel every reaction skipped them.
         if kind != kinds::DELETE && self.timeouts().get(&pk).is_some_and(|t| t.running(now_ms())) {
-            return Some(PostRefused { reason: "this member is timed out in the Armada community", channel_wide: false, awaiting: false });
+            return Some(PostRefused { reason: "this member is timed out in the Armada community", channel_wide: false, awaiting: false, kicked: false });
         }
         if f.ranked {
             let p = f.channel_permissions(&pk, &channel.id_hex);

@@ -456,6 +456,17 @@ impl BridgeRouter {
                  an Armada moderator can approve them under Awaiting approval, where they're listed by their Discord name, and their messages go through from then on."
                     .to_owned(),
             )
+        } else if refused.kicked {
+            // A cleanup of an Armada member list takes the Discord members in
+            // it too, and linking the channel again brings back the same
+            // puppets, still kicked: unsaid, that reads as a broken bridge. A
+            // ban or a Timeout is aimed at one person, and isn't announced.
+            (
+                format!("kicked:{}", link.discord_channel_id),
+                "Some Discord members were removed from the Armada community by a moderator there, so their messages don't reach it. \
+                 Linking this channel again doesn't let them back in."
+                    .to_owned(),
+            )
         } else {
             return;
         };
