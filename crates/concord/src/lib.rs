@@ -13,6 +13,7 @@ pub mod control;
 pub mod delivery;
 pub mod derive;
 pub mod direct_invite;
+pub mod drawn;
 pub mod edition;
 pub mod emoji;
 pub mod grant;

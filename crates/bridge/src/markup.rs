@@ -5,12 +5,10 @@
 //! these rules came from and in Discord's own validation.
 
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::LazyLock;
 
-use concord::emoji::{read_rumor_emoji, shortcodes};
-use concord::markdown::code_ranges;
-use concord::times::{read_times, time_codes};
+use concord::drawn::{Drawn, drawn};
+use concord::emoji::read_rumor_emoji;
 use regex::Regex;
 use url::Url;
 
@@ -154,48 +152,25 @@ fn native_emoji(tags: &[Vec<String>], server: impl Fn(&str) -> Option<NativeEmoj
 }
 
 /// An Armada message's text with its shared times and custom emoji as Discord's
-/// own. Only where Armada draws them: code, links and mentions stay as written.
+/// own, wherever Armada draws them.
 pub fn draw_natively(content: &str, tags: &[Vec<String>], server: impl Fn(&str) -> Option<NativeEmoji>) -> String {
-    static AS_WRITTEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)(?:(?:https?|wss?)://|(?:[a-z0-9_-]{1,63}\.){1,10}[a-z]{2,24}/)[^\s<>|"]+|nostr:[a-z0-9]+"#).unwrap()
-    });
     let emoji = native_emoji(tags, server);
-    let times = read_times(tags, content);
-    if emoji.is_empty() && times.is_empty() {
-        return content.to_owned();
-    }
-    // What isn't plain text, and what a time becomes. Of two that overlap the
-    // first stands: a time in a link or in code is part of it.
-    let mut pieces: Vec<(Range<usize>, Option<String>)> = code_ranges(content).into_iter().map(|at| (at, None)).collect();
-    pieces.extend(AS_WRITTEN.find_iter(content).map(|m| (m.range(), None)));
-    // The `:123:` of a code someone typed would read as a shortcode.
-    pieces.extend(time_codes(content).into_iter().map(|t| (t.at, None)));
-    pieces.extend(times.into_iter().map(|t| (t.at.clone(), Some(t.code()))));
-    pieces.sort_by_key(|(at, _)| at.start);
-
     let mut out = String::with_capacity(content.len());
     let mut last = 0;
-    for (at, drawn) in pieces {
-        if at.start < last {
-            continue;
-        }
-        push_with_emoji(&mut out, &content[last..at.start], &emoji);
-        out.push_str(drawn.as_deref().unwrap_or(&content[at.clone()]));
+    for (at, what) in drawn(content, tags) {
+        let native = match what {
+            Drawn::Time(time) => time.code(),
+            Drawn::Emoji(code) => match emoji.get(code) {
+                Some((id, animated)) => format!("<{}:{code}:{id}>", if *animated { "a" } else { "" }),
+                None => continue,
+            },
+        };
+        out.push_str(&content[last..at.start]);
+        out.push_str(&native);
         last = at.end;
     }
-    push_with_emoji(&mut out, &content[last..], &emoji);
+    out.push_str(&content[last..]);
     out
-}
-
-fn push_with_emoji(out: &mut String, text: &str, emoji: &HashMap<String, NativeEmoji>) {
-    let mut last = 0;
-    for (at, code) in shortcodes(text) {
-        let Some((id, animated)) = emoji.get(code) else { continue };
-        out.push_str(&text[last..at.start]);
-        out.push_str(&format!("<{}:{code}:{id}>", if *animated { "a" } else { "" }));
-        last = at.end;
-    }
-    out.push_str(&text[last..]);
 }
 
 /// An Armada reaction with a custom emoji, as the reaction API names Discord's
@@ -352,23 +327,10 @@ mod tests {
     }
 
     #[test]
-    fn times_and_emoji_are_drawn_only_where_armada_draws_them() {
-        let at = |from: usize, unix: &str, len: usize| vec!["time".to_owned(), from.to_string(), (from + len).to_string(), unix.to_owned(), "R".into()];
-        let emoji = tag(&["emoji", "20", "https://cdn.discordapp.com/emojis/9.png"]);
-        let time = "2021-04-20 21:20:30 UTC";
-        let draw = |text: &str, from: usize| draw_natively(text, &[emoji.clone(), at(from, "1618953630", 23)], no_server);
-        assert_eq!(draw(&format!("é {time}:20:"), 2), "é <t:1618953630:R><:20:9>", "a time's own `:20:` is no emoji");
-        assert_eq!(draw(&format!("`{time} :20:` :20:"), 1), format!("`{time} :20:` <:20:9>"));
-        let linked = format!("https://x.example/{time}");
-        assert_eq!(draw_natively(&linked, &[at(18, "1618953630", 23)], no_server), linked);
-        for as_written in ["https://x.example/:20:/a", "x.example/:20:", "<t:20:R>", "```\n:20:\n```"] {
-            assert_eq!(draw(&format!("{as_written} :20:"), 0), format!("{as_written} <:20:9>"));
-        }
-        assert_eq!(draw("nostr:npub1qqq:20:", 0), "nostr:npub1qqq<:20:9>");
-        // A tag over other text, or naming another moment, says nothing.
-        for tags in [vec![], vec![at(1, "1618953630", 23)], vec![at(0, "1618953631", 23)]] {
-            assert_eq!(draw_natively(time, &tags, no_server), time);
-        }
+    fn times_and_emoji_are_drawn_as_discords_own_around_what_stays_written() {
+        let tags = [tag(&["emoji", "20", "https://cdn.discordapp.com/emojis/9.png"]), tag(&["time", "2", "25", "1618953630", "R"])];
+        assert_eq!(draw_natively("é 2021-04-20 21:20:30 UTC:20: `:20:` :21:", &tags, no_server), "é <t:1618953630:R><:20:9> `:20:` :21:");
+        assert_eq!(draw_natively("at <t:20:R>:20:", &tags, no_server), "at <t:20:R><:20:9>", "a code typed on Armada is Discord's own already");
     }
 
     #[test]
