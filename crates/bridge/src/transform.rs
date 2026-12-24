@@ -166,6 +166,23 @@ pub fn split_for_discord(content: &str, max: usize) -> Vec<String> {
     parts
 }
 
+/// [`split_for_discord`] into at most `most` messages: past that, the last one
+/// ends by saying how many are left out, rather than lose them silently.
+pub fn split_capped(content: &str, max: usize, most: usize) -> Vec<String> {
+    let mut parts = split_for_discord(content, max);
+    let dropped = parts.len().saturating_sub(most);
+    parts.truncate(most);
+    if let Some(last) = parts.last_mut().filter(|_| dropped > 0) {
+        let notice = format!("\n… {dropped} more part{} not mirrored", if dropped == 1 { "" } else { "s" });
+        let room = utf16_prefix(last, max.saturating_sub(utf16_len(&notice)));
+        if room < last.len() {
+            last.truncate(before_markup(&last[..room]));
+        }
+        last.push_str(&notice);
+    }
+    parts
+}
+
 /// Where `window` ends, or where an emoji, mention or time it cuts short
 /// (`<:name:id>`) starts: half of one shows as its raw text.
 fn before_markup(window: &str) -> usize {
@@ -307,6 +324,19 @@ mod tests {
         assert_eq!(split_for_discord(&run, 15), vec!["<:wave:123>"; 3]);
         assert_eq!(split_for_discord("a<bbbbbbbbbbbbbbb", 10), vec!["a", "<bbbbbbbbb", "bbbbbb"], "cut before what may be one, once");
         assert_eq!(split_for_discord(&format!("a<{}", "b".repeat(100)), 90)[0].len(), 90, "nothing so long is one");
+    }
+
+    #[test]
+    fn what_is_past_the_cap_is_said_in_the_last_part() {
+        let words = "word ".repeat(100);
+        assert_eq!(split_capped("a < b", 40, 2), vec!["a < b"], "a short text is as it was");
+        assert_eq!(split_capped(&words[..70], 40, 2), split_for_discord(&words[..70], 40));
+        let parts = split_capped(&words, 40, 2);
+        assert_eq!((parts.len(), parts[1].as_str()), (2, "word word w\n… 11 more parts not mirrored"));
+        // No emoji is cut in half to make room.
+        let parts = split_capped(&"<:wave:123>".repeat(20), 45, 1);
+        assert_eq!(parts, vec!["<:wave:123>\n… 4 more parts not mirrored"]);
+        assert!(split_capped(&"<:wave:123>".repeat(2_000), 2_000, 10).iter().all(|p| utf16_len(p) <= 2_000));
     }
 
     #[test]

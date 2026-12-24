@@ -1098,6 +1098,38 @@ async fn a_discord_edit_brings_its_emoji_and_times_but_not_its_files_again() {
 }
 
 #[tokio::test]
+async fn a_discord_edit_still_links_the_file_that_wasnt_rehosted() {
+    let h = harness_with(|o, blobs| (o.bridge_edits, o.blobs) = (true, Some(blobs.clone() as Arc<dyn BlobPort>)));
+    let video = |signed: &str| DiscordAttachmentIn { url: format!("https://cdn.discordapp.com/attachments/1/3/big.mp4?ex={signed}"), filename: Some("big.mp4".into()) };
+    let msg = DiscordInboundMessage { attachments: [a_cat(&h), vec![video("1")]].concat(), ..discord_msg() };
+    h.router.on_discord_message(msg.clone(), &h.link).await.unwrap();
+    let sent = h.chats().pop().unwrap().rumor;
+    assert!(sent.content.ends_with("/big.mp4?ex=1") && sent.tags.iter().filter(|t| t[0] == "imeta").count() == 1, "{sent:?}");
+    // The edit's payload signs both links anew.
+    let mut cat = a_cat(&h);
+    cat[0].url = cat[0].url.replace("ex=1", "ex=2");
+    let edited = |content: &str| DiscordInboundMessage { content: content.into(), attachments: [cat.clone(), vec![video("2")]].concat(), ..discord_msg() };
+    for (text, want) in [("edited", format!("edited\n{}", video("2").url)), ("", video("2").url)] {
+        h.router.on_discord_edit(&edited(text), &h.link).await.unwrap().expect("edited");
+        assert_eq!(h.chats().pop().unwrap().rumor.content, want);
+    }
+}
+
+#[tokio::test]
+async fn an_armada_edit_grows_no_further_than_a_message_may() {
+    let h = harness_with(|o, _| o.bridge_edits = true);
+    h.webhooks.emoji.lock().unwrap().insert("ok".into(), ("1234567890123456789".into(), false));
+    let alice = Keys::generate();
+    let original = h.chat(&alice, kinds::MESSAGE, "x", sealed_emoji("ok").to_vec());
+    h.router.on_concord_chat(&original, &h.link).await.unwrap();
+    let long = h.chat(&alice, kinds::EDIT, &":ok:".repeat(1_000), vec![s(&["e", original.rumor_id()])]);
+    h.router.on_concord_chat(&long, &h.link).await.unwrap();
+    assert_eq!(h.sent().len(), MAX_DISCORD_PARTS);
+    let last = h.sent().pop().unwrap().content;
+    assert!(last.contains("<:ok:1234567890123456789>\n… ") && last.ends_with(" not mirrored"), "{last}");
+}
+
+#[tokio::test]
 async fn an_armada_edit_keeps_the_messages_emoji_and_posts_no_link_to_its_files() {
     let h = harness_with(|o, blobs| (o.bridge_edits, o.blobs) = (true, Some(blobs.clone() as Arc<dyn BlobPort>)));
     h.webhooks.emoji.lock().unwrap().insert("party".into(), ("77".into(), false));
@@ -1136,10 +1168,22 @@ async fn only_the_newest_messages_are_remembered_for_their_edits() {
         h.router.remember(&i.to_string(), carried(i));
     }
     h.router.remember("1", carried(7));
-    h.router.remember("nothing", Carried { tags: vec![s(&["p", "x"])], files: vec![] });
+    let nothing = || Carried { tags: vec![s(&["p", "x"])], files: vec![] };
+    h.router.remember("nothing", nothing());
     let files = |id: &str| h.router.carried(id).files;
     assert_eq!((files("0"), files("1"), files("2")), (vec![], s(&["7"]), s(&["2"])));
     assert_eq!(h.router.carried.lock().unwrap().len(), REMEMBERED);
+    h.router.remember("1", nothing());
+    assert!(files("1").is_empty(), "an edit that leaves it nothing");
+
+    // Nor more bytes than allowed, however few the messages.
+    let tiny = Carried { tags: vec![s(&["emoji", "a", "b"]); 4_000], files: vec![] };
+    let fit = REMEMBERED_BYTES / tiny.size();
+    for i in 0..=fit {
+        h.router.remember(&format!("tiny{i}"), tiny.clone());
+    }
+    assert!(fit >= 1 && files("2").is_empty());
+    assert_eq!(h.router.carried.lock().unwrap().iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), (1..=fit).map(|i| format!("tiny{i}")).collect::<Vec<_>>());
 }
 
 // ── Attachments ─────────────────────────────────────────────────────────────

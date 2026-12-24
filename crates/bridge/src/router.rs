@@ -40,7 +40,7 @@ use crate::profiles::{Profile, ProfileResolver, fallback_profile};
 use crate::auto_role::Admit;
 use crate::puppets::PuppetCache;
 use crate::store::MappingStore;
-use crate::transform::{DISCORD_MAX_CHARS, concord_to_discord_naming, discord_to_concord, mentioned_pubkeys, split_for_discord, substituted_embed_media};
+use crate::transform::{DISCORD_MAX_CHARS, concord_to_discord_naming, discord_to_concord, mentioned_pubkeys, split_capped, substituted_embed_media};
 use crate::types::{
     ChannelLink, DiscordAttachmentIn, DiscordInboundMessage, DiscordMessageDelete, DiscordReaction, DiscordUserRef, EmbedIn,
     MessageMappingRow, Origin, ReactionMappingRow,
@@ -78,8 +78,10 @@ const MAX_IMETA_TOTAL_BYTES: usize = 25 * 1024 * 1024;
 /// chat message, and a tenth of the worst case.
 const MAX_DISCORD_PARTS: usize = 10;
 
-/// Messages whose edits are drawn from what they carried, per channel at most.
+/// Messages whose edits are drawn from what they carried, per channel at most,
+/// and the bytes held of them: a rumor may be nothing but tiny `emoji` tags.
 const REMEMBERED: usize = 100;
+const REMEMBERED_BYTES: usize = 1024 * 1024;
 
 /// Inbound rumors allowed to queue for one bridged channel before new ones are
 /// dropped. Deep enough that a legitimate burst or a catch-up backfill never
@@ -183,14 +185,28 @@ pub trait WebhookSender: Send + Sync {
     }
 }
 
-/// What a mirrored Armada message carried that an edit of it leaves out: an
-/// edit brings its text, and only the emoji of that.
+/// What a mirrored message carried that an edit of it leaves out: an edit
+/// brings its text, and an Armada one only the emoji of that. Lost with a
+/// restart: a later edit then names the message's files by their links again.
 #[derive(Clone, Default)]
 struct Carried {
-    /// Its `emoji` and `imeta` tags, as its edits so far leave them.
+    /// An Armada message's `emoji` and `imeta` tags, as its edits so far leave
+    /// them.
     tags: Vec<Vec<String>>,
-    /// Links that left its text, posted as files.
+    /// Links its text doesn't name, since what they lead to crossed as a file.
     files: Vec<String>,
+}
+
+impl Carried {
+    /// Bytes held, about: a short string costs more to keep than to spell.
+    fn size(&self) -> usize {
+        self.tags.iter().flatten().chain(&self.files).map(|s| s.len() + 48).sum()
+    }
+}
+
+/// A Discord CDN link without its signature, which each payload renews.
+fn unsigned(url: &str) -> &str {
+    url.split_once('?').map_or(url, |(path, _)| path)
 }
 
 /// How a reply's first line starts: it names the message the reply answers
@@ -319,16 +335,19 @@ impl BridgeRouter {
 
     /// Remember what a mirrored message carries, where edits cross at all.
     fn remember(&self, rumor_id: &str, mut now: Carried) {
-        now.tags.retain(|t| t.first().is_some_and(|n| n == "emoji" || n == "imeta"));
-        if !self.options.bridge_edits || (now.tags.is_empty() && now.files.is_empty()) {
+        if !self.options.bridge_edits {
             return;
         }
+        now.tags.retain(|t| t.first().is_some_and(|n| n == "emoji" || n == "imeta"));
         let mut carried = self.carried.lock().unwrap_or_else(|e| e.into_inner());
         carried.retain(|(id, _)| id != rumor_id);
-        if carried.len() == REMEMBERED {
-            carried.pop_front();
+        if now.tags.is_empty() && now.files.is_empty() {
+            return;
         }
         carried.push_back((rumor_id.to_owned(), now));
+        while carried.len() > REMEMBERED || carried.iter().map(|(_, c)| c.size()).sum::<usize>() > REMEMBERED_BYTES {
+            carried.pop_front();
+        }
     }
 
     /// Judge what Armada held again: what stands now is mirrored as a late
@@ -598,6 +617,8 @@ impl BridgeRouter {
         };
         self.tag_embed_media(&source, &mut tags);
         let attachments = self.rehost_attachments(&source, &puppet.keys, &mut tags).await;
+        let rehosted = source.attachments.iter().zip(&attachments).filter(|(was, now)| was.url != now.url);
+        let files = rehosted.map(|(was, _)| unsigned(&was.url).to_owned()).collect();
         let (content, times) = take_times(&discord_to_concord(&DiscordInboundMessage { attachments, ..source }));
         if content.is_empty() {
             return Ok(None);
@@ -634,6 +655,7 @@ impl BridgeRouter {
                 part_index: 0,
             })
             .await?;
+        self.remember(&rumor.id, Carried { tags: vec![], files });
         Ok(Some(rumor.id))
     }
 
@@ -670,12 +692,13 @@ impl BridgeRouter {
             return Ok(None);
         }
         let Some(channel) = self.channel(link) else { return Ok(None) };
-        // Files rehosted with the message still show below an edit's text, by
-        // the message's own `imeta`: named in the text too, they'd show twice.
-        let rehosted = self.options.blobs.is_some() && !msg.attachments.is_empty();
-        let text = if rehosted { discord_to_concord(&DiscordInboundMessage { attachments: vec![], ..msg.clone() }) } else { discord_to_concord(msg) };
-        let (content, times) = take_times(&text);
-        if content.is_empty() && !rehosted {
+        // A file rehosted with the message still shows below an edit's text, by
+        // the message's own `imeta`: named in the text too, it'd show twice. Any
+        // other has only its link.
+        let files = self.carried(&row.concord_rumor_id).files;
+        let (rehosted, linked): (Vec<_>, Vec<_>) = msg.attachments.iter().cloned().partition(|a| files.iter().any(|f| f == unsigned(&a.url)));
+        let (content, times) = take_times(&discord_to_concord(&DiscordInboundMessage { attachments: linked, ..msg.clone() }));
+        if content.is_empty() && rehosted.is_empty() {
             return Ok(None);
         }
         let puppet = self.puppets.get(&row.author_ref)?;
@@ -879,29 +902,13 @@ impl BridgeRouter {
         if let Some(line) = self.reply_line(chat, link).await? {
             text = if text.is_empty() { line } else { format!("{line}\n{text}") };
         }
-        let mut parts = split_for_discord(&text, DISCORD_MAX_CHARS);
-        // Cap the fan-out. Inbound length is bounded only by what NIP-44 can
-        // carry (~64 KB), so without this one publish by one member becomes ~33
-        // webhook sends and 33 mapping rows — a flood amplifier available to
-        // anyone who can post in the Concord channel.
-        let dropped = parts.len().saturating_sub(MAX_DISCORD_PARTS);
-        if dropped > 0 {
-            parts.truncate(MAX_DISCORD_PARTS);
-            // Say so in-channel rather than silently losing the tail; replace
-            // the end of the last part instead of appending past 2000.
-            let notice = format!("\n… {dropped} more part{} not mirrored", if dropped == 1 { "" } else { "s" });
-            let last = parts.last_mut().expect("capped at ten, so non-empty");
-            let keep = DISCORD_MAX_CHARS.saturating_sub(notice.encode_utf16().count());
-            let mut units = 0;
-            let cut = last.char_indices().find(|(_, c)| {
-                units += c.len_utf16();
-                units > keep
-            });
-            if let Some((i, _)) = cut {
-                last.truncate(i);
-            }
-            last.push_str(&notice);
-        }
+        // Inbound length is bounded only by what NIP-44 can carry (~64 KB), and
+        // an emoji drawn is longer than its name: uncapped, one publish by one
+        // member becomes a flood of webhook sends and mapping rows.
+        let parts = split_capped(&text, DISCORD_MAX_CHARS, MAX_DISCORD_PARTS);
+        // Before the first send: an edit of a message that got only partly
+        // through still needs it.
+        self.remember(chat.rumor_id(), Carried { tags: chat.tags().to_vec(), files: urls });
         let mut files = Some(files);
         let mut ids = Vec::new();
         for (index, part) in parts.into_iter().enumerate() {
@@ -927,7 +934,6 @@ impl BridgeRouter {
                 .await?;
             ids.push(discord_message_id);
         }
-        self.remember(chat.rumor_id(), Carried { tags: chat.tags().to_vec(), files: urls });
         Ok(ids)
     }
 
@@ -1040,7 +1046,7 @@ impl BridgeRouter {
         {
             text = if text.is_empty() { line.to_owned() } else { format!("{line}\n{text}") };
         }
-        let parts = split_for_discord(&text, DISCORD_MAX_CHARS);
+        let parts = split_capped(&text, DISCORD_MAX_CHARS, MAX_DISCORD_PARTS);
         for (i, row) in rows.iter().enumerate() {
             let content = parts.get(i).map(String::as_str).unwrap_or("*(removed by edit)*");
             if let Err(error) = self.webhooks.edit(link, &row.discord_message_id, content).await {

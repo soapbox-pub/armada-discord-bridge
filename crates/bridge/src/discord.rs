@@ -130,7 +130,7 @@ fn intents() -> Intents {
 /// as raw text. Guild creates are the large ones (full channel, role and
 /// emoji lists) and are wanted for the [`Directory`]: one per server on
 /// connect, kept only as names and ids, then dropped. With them the portal's
-/// resident memory stayed at ~385MB (2026-10-16).
+/// resident memory stayed at ~385MB (2026-10-16, emoji not yet kept).
 fn wanted_events() -> EventTypeFlags {
     EventTypeFlags::READY
         | EventTypeFlags::MESSAGE_CREATE
