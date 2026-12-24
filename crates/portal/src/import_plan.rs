@@ -44,6 +44,7 @@ mod d {
     pub const CHANGE_NICKNAME: u64 = 1 << 26;
     pub const MANAGE_NICKNAMES: u64 = 1 << 27;
     pub const MANAGE_ROLES: u64 = 1 << 28;
+    pub const MANAGE_EXPRESSIONS: u64 = 1 << 30;
     pub const SEND_MESSAGES_IN_THREADS: u64 = 1 << 38;
     pub const MODERATE_MEMBERS: u64 = 1 << 40;
     pub const PIN_MESSAGES: u64 = 1 << 51;
@@ -52,7 +53,7 @@ mod d {
 /// Discord bit → Concord bit. Roles v2 (CORD-04 §3) brought Concord the
 /// channel permissions Discord has (view, send, react, voice, timeouts,
 /// nicknames), so a Discord role now carries across nearly whole.
-const BIT_MAP: [(u64, u64); 27] = [
+const BIT_MAP: [(u64, u64); 28] = [
     (d::MANAGE_ROLES, perm::MANAGE_ROLES),
     (d::MANAGE_CHANNELS, perm::MANAGE_CHANNELS),
     (d::MANAGE_GUILD, perm::MANAGE_METADATA),
@@ -81,6 +82,7 @@ const BIT_MAP: [(u64, u64); 27] = [
     (d::MODERATE_MEMBERS, perm::MODERATE_MEMBERS),
     (d::MANAGE_NICKNAMES, perm::MANAGE_NICKNAMES),
     (d::CHANGE_NICKNAME, perm::CHANGE_NICKNAME),
+    (d::MANAGE_EXPRESSIONS, perm::MANAGE_EMOJI),
 ];
 
 /// Every Concord bit an import can map to: what Discord's Administrator
@@ -769,13 +771,12 @@ fn plan_channels(snapshot: &GuildSnapshot, roles: &[PlannedRole], everyone: u64,
 }
 
 /// Human labels for the Discord bits we deliberately drop, preview copy.
-const DISCORD_ONLY: [(u64, &str); 8] = [
+const DISCORD_ONLY: [(u64, &str); 7] = [
     (1 << 12, "Send TTS Messages"),
     (1 << 14, "Embed Links"),
     (1 << 18, "Use External Emojis"),
     (1 << 25, "Use Voice Activity"),
     (1 << 29, "Manage Webhooks"),
-    (1 << 30, "Manage Expressions"),
     (1 << 33, "Manage Events"),
     (1 << 34, "Manage Threads"),
 ];
@@ -1069,10 +1070,11 @@ mod tests {
 
     #[test]
     fn maps_individual_bits_and_reports_dropped_discord_only_ones() {
-        let bits = (1 << 1) | (1 << 2) | (1 << 13) | (1 << 22) | (1 << 29); // kick, ban, manage messages, mute, webhooks
+        // Kick, ban, manage messages, mute, webhooks, expressions.
+        let bits = (1 << 1) | (1 << 2) | (1 << 13) | (1 << 22) | (1 << 29) | (1 << 30);
         let MappedPermissions { permissions, dropped } = map_role_permissions(bits);
         // Pinning rode Manage Messages on Discord before it had its own bit.
-        assert_eq!(permissions, perm::KICK | perm::BAN | perm::MANAGE_MESSAGES | perm::PIN_MESSAGES | perm::MUTE_MEMBERS);
+        assert_eq!(permissions, perm::KICK | perm::BAN | perm::MANAGE_MESSAGES | perm::PIN_MESSAGES | perm::MUTE_MEMBERS | perm::MANAGE_EMOJI);
         assert_eq!(dropped, ["Manage Webhooks"]);
     }
 
