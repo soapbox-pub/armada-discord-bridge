@@ -1,11 +1,16 @@
 //! Pure text helpers the router applies at the boundary: emoji in both
-//! directions, markdown escaping for bridge-authored chrome, and GIF-picker
-//! media resolution. Every regex here spells `\w` and `\d` as ASCII classes,
-//! because that is what they mean in the JavaScript these rules came from and
-//! in Discord's own validation.
+//! directions, Armada's shared times, markdown escaping for bridge-authored
+//! chrome, and GIF-picker media resolution. Every regex here spells `\w` and
+//! `\d` as ASCII classes, because that is what they mean in the JavaScript
+//! these rules came from and in Discord's own validation.
 
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::LazyLock;
 
+use concord::emoji::{read_rumor_emoji, shortcodes};
+use concord::markdown::code_ranges;
+use concord::times::{read_times, time_codes};
 use regex::Regex;
 use url::Url;
 
@@ -28,9 +33,12 @@ const MAX_EMBED_NAME_CHARS: usize = 80;
 /// `PUT /channels/…/reactions/{emoji}/@me`.
 static EMOJI_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_]{2,32}$").unwrap());
 
+/// One of Discord's custom emoji: its id, and whether it's animated.
+pub type NativeEmoji = (String, bool);
+
 /// NIP-25 reaction content -> a Discord-reactable unicode emoji, or `None` for
-/// content Discord would reject ("+"/"" mean like, "-" dislike; NIP-30
-/// `:shortcode:` custom emoji have no Discord equivalent).
+/// content Discord would reject ("+"/"" mean like, "-" dislike; a NIP-30
+/// `:shortcode:` is [`native_reaction`]'s).
 ///
 /// The test used to be "contains a pictograph" while the RETURN was the entire
 /// trimmed content, so a kind 7 whose content was "👍" followed by 60KB of text
@@ -104,7 +112,7 @@ pub fn discord_emoji_url(id: &str, animated: bool) -> String {
 /// `cdn.discordapp.com/emojis/<digits>.` ANYWHERE in the string, so
 /// `https://evil.example/?x=cdn.discordapp.com/emojis/1.` passed and a foreign
 /// host got to name the emoji Discord would be asked about.
-fn discord_emoji(raw: &str) -> Option<(String, bool)> {
+fn discord_emoji(raw: &str) -> Option<NativeEmoji> {
     static PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/emojis/([0-9]{1,25})\.([A-Za-z0-9_]+)$").unwrap());
     let url = Url::parse(raw).ok()?;
     if url.scheme() != "https" || url.host_str() != Some("cdn.discordapp.com") {
@@ -130,28 +138,72 @@ pub fn custom_emoji_tags(content: &str) -> Vec<Vec<String>> {
     tags
 }
 
-/// The reverse of [`custom_emoji_tags`]: an Armada `:shortcode:` whose emoji tag
-/// points at Discord's emoji CDN becomes native Discord markup, so mirrors
-/// render the image. Foreign emoji URLs stay as text.
-pub fn apply_custom_emoji(content: &str, tags: &[Vec<String>]) -> String {
-    let mut out = content.to_owned();
-    for tag in tags {
-        let (Some(name), Some(url)) = (tag.get(1), tag.get(2)) else { continue };
-        if tag[0] != "emoji" || name.is_empty() || url.is_empty() || !EMOJI_NAME.is_match(name) {
+/// Discord's own emoji for each custom emoji a rumor carries, by shortcode: the
+/// one its image on Discord's CDN is of, else the server's of the same name,
+/// since a webhook can't bring an image of its own. One with neither stays
+/// text, and so does a shortcode the tags don't draw in Armada.
+fn native_emoji(tags: &[Vec<String>], server: impl Fn(&str) -> Option<NativeEmoji>) -> HashMap<String, NativeEmoji> {
+    let emoji = read_rumor_emoji(tags);
+    let plain = emoji.plain.into_iter().map(|(code, url)| (code, discord_emoji(&url)));
+    let sealed = emoji.sealed.into_iter().map(|e| (e.shortcode, None));
+    plain
+        .chain(sealed)
+        .filter(|(code, _)| EMOJI_NAME.is_match(code))
+        .filter_map(|(code, own)| own.or_else(|| server(&code)).map(|native| (code, native)))
+        .collect()
+}
+
+/// An Armada message's text with its shared times and custom emoji as Discord's
+/// own. Only where Armada draws them: code, links and mentions stay as written.
+pub fn draw_natively(content: &str, tags: &[Vec<String>], server: impl Fn(&str) -> Option<NativeEmoji>) -> String {
+    static AS_WRITTEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(?:(?:https?|wss?)://|(?:[a-z0-9_-]{1,63}\.){1,10}[a-z]{2,24}/)[^\s<>|"]+|nostr:[a-z0-9]+"#).unwrap()
+    });
+    let emoji = native_emoji(tags, server);
+    let times = read_times(tags, content);
+    if emoji.is_empty() && times.is_empty() {
+        return content.to_owned();
+    }
+    // What isn't plain text, and what a time becomes. Of two that overlap the
+    // first stands: a time in a link or in code is part of it.
+    let mut pieces: Vec<(Range<usize>, Option<String>)> = code_ranges(content).into_iter().map(|at| (at, None)).collect();
+    pieces.extend(AS_WRITTEN.find_iter(content).map(|m| (m.range(), None)));
+    // The `:123:` of a code someone typed would read as a shortcode.
+    pieces.extend(time_codes(content).into_iter().map(|t| (t.at, None)));
+    pieces.extend(times.into_iter().map(|t| (t.at.clone(), Some(t.code()))));
+    pieces.sort_by_key(|(at, _)| at.start);
+
+    let mut out = String::with_capacity(content.len());
+    let mut last = 0;
+    for (at, drawn) in pieces {
+        if at.start < last {
             continue;
         }
-        let Some((id, animated)) = discord_emoji(url) else { continue };
-        out = out.replace(&format!(":{name}:"), &format!("<{}:{name}:{id}>", if animated { "a" } else { "" }));
+        push_with_emoji(&mut out, &content[last..at.start], &emoji);
+        out.push_str(drawn.as_deref().unwrap_or(&content[at.clone()]));
+        last = at.end;
     }
+    push_with_emoji(&mut out, &content[last..], &emoji);
     out
 }
 
-/// An Armada custom-emoji reaction whose image lives on Discord's emoji CDN maps
-/// back to the native emoji (`name:id`, reactable by the bot).
-pub fn concord_custom_emoji_to_discord(tags: &[Vec<String>]) -> Option<String> {
-    let tag = tags.iter().find(|t| t.first().is_some_and(|n| n == "emoji") && t.len() >= 3 && !t[1].is_empty() && !t[2].is_empty())?;
-    let (id, _) = discord_emoji(&tag[2])?;
-    EMOJI_NAME.is_match(&tag[1]).then(|| format!("{}:{id}", tag[1]))
+fn push_with_emoji(out: &mut String, text: &str, emoji: &HashMap<String, NativeEmoji>) {
+    let mut last = 0;
+    for (at, code) in shortcodes(text) {
+        let Some((id, animated)) = emoji.get(code) else { continue };
+        out.push_str(&text[last..at.start]);
+        out.push_str(&format!("<{}:{code}:{id}>", if *animated { "a" } else { "" }));
+        last = at.end;
+    }
+    out.push_str(&text[last..]);
+}
+
+/// An Armada reaction with a custom emoji, as the reaction API names Discord's
+/// own (`name:id`). The tag naming the reaction's shortcode is its image, as in
+/// Armada; any other says nothing about it.
+pub fn native_reaction(content: &str, tags: &[Vec<String>], server: impl Fn(&str) -> Option<NativeEmoji>) -> Option<String> {
+    let code = content.strip_prefix(':')?.strip_suffix(':')?;
+    native_emoji(tags, server).get(code).map(|(id, _)| format!("{code}:{id}"))
 }
 
 /// URLs that ride as file uploads leave the content, or Discord renders the
@@ -258,17 +310,65 @@ mod tests {
                 vec!["emoji".to_string(), "dance".into(), "https://cdn.discordapp.com/emojis/456.gif".into()],
             ]
         );
-        assert_eq!(apply_custom_emoji("hi :blob: :dance:", &tags), "hi <:blob:123> <a:dance:456>");
-        assert_eq!(concord_custom_emoji_to_discord(&tags).as_deref(), Some("blob:123"));
+        assert_eq!(draw_natively("hi :blob: :dance:", &tags, no_server), "hi <:blob:123> <a:dance:456>");
+        assert_eq!(native_reaction(":dance:", &tags, no_server).as_deref(), Some("dance:456"), "the tag naming it, not the first");
+        assert_eq!(native_reaction(":other:", &tags, no_server), None);
+    }
+
+    fn no_server(_: &str) -> Option<NativeEmoji> {
+        None
+    }
+
+    fn tag(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| (*p).to_owned()).collect()
     }
 
     #[test]
     fn refuses_emoji_urls_that_only_mention_the_cdn() {
-        let tags = vec![vec!["emoji".to_string(), "blob".into(), "https://evil.example/?x=cdn.discordapp.com/emojis/1.png".into()]];
-        assert_eq!(apply_custom_emoji(":blob:", &tags), ":blob:");
-        assert_eq!(concord_custom_emoji_to_discord(&tags), None);
-        let long = vec![vec!["emoji".to_string(), "x".repeat(60), "https://cdn.discordapp.com/emojis/1.png".into()]];
-        assert_eq!(concord_custom_emoji_to_discord(&long), None);
+        let tags = vec![tag(&["emoji", "blob", "https://evil.example/?x=cdn.discordapp.com/emojis/1.png"])];
+        assert_eq!(draw_natively(":blob:", &tags, no_server), ":blob:");
+        assert_eq!(native_reaction(":blob:", &tags, no_server), None);
+        let long = "x".repeat(60);
+        let tags = vec![tag(&["emoji", &long, "https://cdn.discordapp.com/emojis/1.png"])];
+        assert_eq!(native_reaction(&format!(":{long}:"), &tags, no_server), None);
+    }
+
+    #[test]
+    fn an_emoji_discord_has_no_image_of_is_the_servers_of_that_name() {
+        let server = |name: &str| (name == "party").then(|| ("77".to_owned(), true));
+        let (key, nonce, ox) = ("a".repeat(64), "b".repeat(32), "c".repeat(64));
+        let imeta = |url: &str, key: &str| {
+            vec!["imeta".into(), format!("url {url}"), "m image/png".into(), "encryption-algorithm aes-gcm".into(), format!("decryption-key {key}"), format!("decryption-nonce {nonce}"), format!("ox {ox}")]
+        };
+        let sealed = vec![tag(&["emoji", "party", "https://b.example/1"]), imeta("https://b.example/1", &key), tag(&["emoji", "gone", "https://b.example/2"])];
+        assert_eq!(draw_natively(":party: :gone: :party", &sealed, server), "<a:party:77> :gone: :party");
+        assert_eq!(native_reaction(":party:", &sealed, server).as_deref(), Some("party:77"));
+        // Its own image wins over a namesake, and what Armada leaves as text stays text.
+        let own = vec![tag(&["emoji", "party", "https://cdn.discordapp.com/emojis/5.png"])];
+        assert_eq!(draw_natively(":party:", &own, server), "<:party:5>");
+        assert_eq!(draw_natively(":party:", &[], server), ":party:");
+        let unreadable = vec![tag(&["emoji", "party", "https://b.example/1"]), imeta("https://b.example/1", "short")];
+        assert_eq!(draw_natively(":party:", &unreadable, server), ":party:");
+    }
+
+    #[test]
+    fn times_and_emoji_are_drawn_only_where_armada_draws_them() {
+        let at = |from: usize, unix: &str, len: usize| vec!["time".to_owned(), from.to_string(), (from + len).to_string(), unix.to_owned(), "R".into()];
+        let emoji = tag(&["emoji", "20", "https://cdn.discordapp.com/emojis/9.png"]);
+        let time = "2021-04-20 21:20:30 UTC";
+        let draw = |text: &str, from: usize| draw_natively(text, &[emoji.clone(), at(from, "1618953630", 23)], no_server);
+        assert_eq!(draw(&format!("é {time}:20:"), 2), "é <t:1618953630:R><:20:9>", "a time's own `:20:` is no emoji");
+        assert_eq!(draw(&format!("`{time} :20:` :20:"), 1), format!("`{time} :20:` <:20:9>"));
+        let linked = format!("https://x.example/{time}");
+        assert_eq!(draw_natively(&linked, &[at(18, "1618953630", 23)], no_server), linked);
+        for as_written in ["https://x.example/:20:/a", "x.example/:20:", "<t:20:R>", "```\n:20:\n```"] {
+            assert_eq!(draw(&format!("{as_written} :20:"), 0), format!("{as_written} <:20:9>"));
+        }
+        assert_eq!(draw("nostr:npub1qqq:20:", 0), "nostr:npub1qqq<:20:9>");
+        // A tag over other text, or naming another moment, says nothing.
+        for tags in [vec![], vec![at(1, "1618953630", 23)], vec![at(0, "1618953631", 23)]] {
+            assert_eq!(draw_natively(time, &tags, no_server), time);
+        }
     }
 
     #[test]

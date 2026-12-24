@@ -27,6 +27,8 @@ struct FakeWebhooks {
     edited: Mutex<Vec<(String, String)>>,
     reactions: Mutex<Vec<(String, String)>>,
     unreacted: Mutex<Vec<(String, String)>>,
+    /// The server's own emoji, by name.
+    emoji: Mutex<HashMap<String, NativeEmoji>>,
     typing: AtomicUsize,
     seq: AtomicUsize,
 }
@@ -63,6 +65,9 @@ impl WebhookSender for FakeWebhooks {
         }
         let index = id.parse::<usize>().ok().and_then(|n| n.checked_sub(9000));
         Ok(index.and_then(|i| self.sent.lock().unwrap().get(i).map(|m| m.content.clone())))
+    }
+    fn server_emoji(&self, _: &ChannelLink, name: &str) -> Option<NativeEmoji> {
+        self.emoji.lock().unwrap().get(name).cloned()
     }
 }
 
@@ -766,6 +771,56 @@ async fn mirrors_custom_discord_emoji_as_native_markup() {
     assert_eq!(h.sent()[0].content, "hi <:blob:123>");
 }
 
+/// A community emoji's tags (CORD-04 §11), as Armada sends them.
+fn sealed_emoji(name: &str) -> [Vec<String>; 2] {
+    let url = format!("https://blossom.example/{name}");
+    let hex = |c: &str, n: usize| c.repeat(n);
+    [
+        s(&["emoji", name, &url]),
+        vec![
+            "imeta".into(),
+            format!("url {url}"),
+            "m image/png".into(),
+            "encryption-algorithm aes-gcm".into(),
+            format!("decryption-key {}", hex("a", 64)),
+            format!("decryption-nonce {}", hex("b", 32)),
+            format!("ox {}", hex("c", 64)),
+        ],
+    ]
+}
+
+#[tokio::test]
+async fn a_community_emoji_is_the_servers_of_that_name_or_text_and_never_a_file() {
+    let h = with_blobs();
+    h.webhooks.emoji.lock().unwrap().insert("party".into(), ("77".into(), true));
+    let tags: Vec<Vec<String>> = [sealed_emoji("party"), sealed_emoji("cat-1")].concat();
+    let chat = h.chat(&Keys::generate(), kinds::MESSAGE, ":party: `:party:` :cat-1:", tags.clone());
+    let ids = h.router.on_concord_chat(&chat, &h.link).await.unwrap();
+    let sent = h.sent().pop().unwrap();
+    assert_eq!((sent.content.as_str(), sent.files.len()), ("<a:party:77> `:party:` :cat-1:", 0));
+    assert_eq!(h.blobs.downloads.load(Ordering::SeqCst), 0, "nor fetched as one");
+
+    // Reactions the same: the server's own, or nothing.
+    let react = |emoji: &str| h.chat(&Keys::generate(), kinds::REACTION, emoji, [vec![s(&["e", chat.rumor_id()])], tags.clone()].concat());
+    h.router.on_concord_chat(&react(":cat-1:"), &h.link).await.unwrap();
+    h.router.on_concord_chat(&react(":party:"), &h.link).await.unwrap();
+    assert_eq!(*h.webhooks.reactions.lock().unwrap(), [(ids[0].clone(), "party:77".into())]);
+}
+
+#[tokio::test]
+async fn a_shared_time_crosses_both_ways_as_one() {
+    let h = harness();
+    let time = s(&["time", "3", "23", "1618953600", "R"]);
+    h.router.on_concord_chat(&h.chat(&Keys::generate(), kinds::MESSAGE, "at 2021-04-20 21:20 UTC!", vec![time.clone()]), &h.link).await.unwrap();
+    assert_eq!(h.sent()[0].content, "at <t:1618953600:R>!");
+
+    let msg = DiscordInboundMessage { content: "at <t:1618953600:R>! `<t:1618953600>`".into(), ..discord_msg() };
+    h.router.on_discord_message(msg, &h.link).await.unwrap();
+    let rumor = h.chats().pop().unwrap().rumor;
+    assert_eq!(rumor.content, "at 2021-04-20 21:20 UTC! `<t:1618953600>`");
+    assert_eq!(rumor.tags.iter().filter(|t| t[0] == "time").collect::<Vec<_>>(), [&time]);
+}
+
 // ── Replies ─────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -1007,6 +1062,84 @@ async fn edits_cross_both_ways_when_enabled_author_only() {
     assert!(h.webhooks.edited.lock().unwrap().is_empty());
     h.router.on_concord_chat(&h.chat(&alice, kinds::EDIT, "fixed", vec![s(&["e", original.rumor_id()])]), &h.link).await.unwrap();
     assert_eq!(*h.webhooks.edited.lock().unwrap(), vec![(ids[0].clone(), "fixed".into())]);
+}
+
+/// A file as a Discord message has it, there to be rehosted.
+fn a_cat(h: &Harness) -> Vec<DiscordAttachmentIn> {
+    let cdn = "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=1";
+    h.blobs.blobs.lock().unwrap().insert(cdn.into(), (b"png".to_vec(), "image/png".into()));
+    vec![DiscordAttachmentIn { url: cdn.into(), filename: Some("cat.png".into()) }]
+}
+
+#[tokio::test]
+async fn a_discord_edit_brings_its_emoji_and_times_but_not_its_files_again() {
+    let h = harness_with(|o, blobs| (o.bridge_edits, o.blobs) = (true, Some(blobs.clone() as Arc<dyn BlobPort>)));
+    let msg = DiscordInboundMessage { attachments: a_cat(&h), ..discord_msg() };
+    h.router.on_discord_message(msg.clone(), &h.link).await.unwrap();
+    let edited = DiscordInboundMessage { content: "<:blob:123> at <t:1618953600:R>".into(), ..msg.clone() };
+    h.router.on_discord_edit(&edited, &h.link).await.unwrap().expect("edited");
+    let edit = h.chats().pop().unwrap().rumor;
+    // The message's own `imeta` still shows the file below the text.
+    assert_eq!(edit.content, ":blob: at 2021-04-20 21:20 UTC");
+    assert!(edit.tags.contains(&s(&["emoji", "blob", "https://cdn.discordapp.com/emojis/123.png"])));
+    assert!(edit.tags.contains(&s(&["time", "10", "30", "1618953600", "R"])), "{:?}", edit.tags);
+
+    // Its text taken away leaves the file.
+    h.router.on_discord_edit(&DiscordInboundMessage { content: String::new(), ..msg }, &h.link).await.unwrap().expect("edited");
+    assert_eq!(h.chats().pop().unwrap().rumor.content, "");
+    assert_eq!(h.router.on_discord_edit(&DiscordInboundMessage { content: String::new(), ..discord_msg() }, &h.link).await.unwrap(), None);
+
+    // With nowhere to rehost it, the text is all that names the file.
+    let h = harness_with(|o, _| o.bridge_edits = true);
+    let msg = DiscordInboundMessage { attachments: a_cat(&h), ..discord_msg() };
+    h.router.on_discord_message(msg.clone(), &h.link).await.unwrap();
+    h.router.on_discord_edit(&DiscordInboundMessage { content: "edited".into(), ..msg.clone() }, &h.link).await.unwrap();
+    assert_eq!(h.chats().pop().unwrap().rumor.content, format!("edited\n{}", msg.attachments[0].url));
+}
+
+#[tokio::test]
+async fn an_armada_edit_keeps_the_messages_emoji_and_posts_no_link_to_its_files() {
+    let h = harness_with(|o, blobs| (o.bridge_edits, o.blobs) = (true, Some(blobs.clone() as Arc<dyn BlobPort>)));
+    h.webhooks.emoji.lock().unwrap().insert("party".into(), ("77".into(), false));
+    let url = "https://blossom.example/abc";
+    h.blobs.blobs.lock().unwrap().insert(url.into(), (b"png".to_vec(), "image/png".into()));
+    let alice = Keys::generate();
+    let tags = [vec![s(&["imeta", &format!("url {url}"), "m image/png"])], sealed_emoji("party").to_vec()].concat();
+    let original = h.chat(&alice, kinds::MESSAGE, &format!(":party: look\n{url}"), tags);
+    h.router.on_concord_chat(&original, &h.link).await.unwrap();
+    assert_eq!((h.sent()[0].content.as_str(), h.sent()[0].files.len()), ("<:party:77> look", 1));
+
+    // Armada's edit box holds the text as sent, the file's link included.
+    let edit = |text: &str, tags: Vec<Vec<String>>| h.chat(&alice, kinds::EDIT, &format!("{text}\n{url}"), [vec![s(&["e", original.rumor_id()])], tags].concat());
+    let shown = || h.webhooks.edited.lock().unwrap().last().unwrap().1.clone();
+    let blob = s(&["emoji", "blob", "https://cdn.discordapp.com/emojis/1.png"]);
+    let steps = [
+        // From a client that tags none, then one naming another, then none again.
+        (":party: at 2021-04-20 21:20 UTC", vec![s(&["time", "11", "31", "1618953600", "t"])], "<:party:77> at <t:1618953600:t>"),
+        (":party: :blob:", vec![blob], "<:party:77> <:blob:1>"),
+        ("2021-04-20 21:20 UTC :blob:", vec![], "2021-04-20 21:20 UTC <:blob:1>"),
+    ];
+    for (text, tags, want) in steps {
+        h.router.on_concord_chat(&edit(text, tags), &h.link).await.unwrap();
+        assert_eq!(shown(), want);
+    }
+    // An edit of the file's link alone leaves just the file.
+    h.router.on_concord_chat(&h.chat(&alice, kinds::EDIT, url, vec![s(&["e", original.rumor_id()])]), &h.link).await.unwrap();
+    assert_eq!(shown(), "");
+}
+
+#[tokio::test]
+async fn only_the_newest_messages_are_remembered_for_their_edits() {
+    let h = harness_with(|o, _| o.bridge_edits = true);
+    let carried = |i: usize| Carried { tags: vec![], files: vec![i.to_string()] };
+    for i in 0..=REMEMBERED {
+        h.router.remember(&i.to_string(), carried(i));
+    }
+    h.router.remember("1", carried(7));
+    h.router.remember("nothing", Carried { tags: vec![s(&["p", "x"])], files: vec![] });
+    let files = |id: &str| h.router.carried(id).files;
+    assert_eq!((files("0"), files("1"), files("2")), (vec![], s(&["7"]), s(&["2"])));
+    assert_eq!(h.router.carried.lock().unwrap().len(), REMEMBERED);
 }
 
 // ── Attachments ─────────────────────────────────────────────────────────────

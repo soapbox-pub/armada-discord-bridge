@@ -1,9 +1,10 @@
 //! Discord adapter: gateway ingestion and webhook impersonation.
 //!
-//! Gateway: GUILDS + GUILD_MESSAGES + GUILD_MESSAGE_REACTIONS +
-//! GUILD_MESSAGE_TYPING + MESSAGE_CONTENT (privileged; toggle in the developer
-//! portal). Events map to the router's transport-agnostic shapes in
-//! [`crate::types`]; twilight types never cross the router boundary.
+//! Gateway: GUILDS + GUILD_EMOJIS_AND_STICKERS + GUILD_MESSAGES +
+//! GUILD_MESSAGE_REACTIONS + GUILD_MESSAGE_TYPING + MESSAGE_CONTENT
+//! (privileged; toggle in the developer portal). Events map to the router's
+//! transport-agnostic shapes in [`crate::types`]; twilight types never cross
+//! the router boundary.
 //!
 //! Webhooks: one `armada-bridge` webhook per bridged channel, created on
 //! demand and cached; per-message username/avatar overrides render Concord
@@ -19,8 +20,8 @@
 //! (`member.nick`, `author.global_name`, `author.name`), and the one event
 //! that lacks them (reaction remove) fetches the user over REST. Do not add
 //! twilight-cache-inmemory back without bounding it. The one thing kept is
-//! [`Directory`]: server and text-channel names and each channel's newest
-//! message id, one entry per server and channel, removed when they go.
+//! [`Directory`]: server and text-channel names, each channel's newest message
+//! id and each server's emoji, removed when they go.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
@@ -43,6 +44,7 @@ use twilight_model::channel::message::{AllowedMentions, Embed, EmojiReactionType
 use twilight_model::channel::{Channel, ChannelType, Message};
 use twilight_model::gateway::payload::incoming::GuildCreate;
 use twilight_model::gateway::GatewayReaction;
+use twilight_model::guild::Emoji;
 use twilight_model::http::attachment::Attachment;
 use twilight_model::id::Id;
 use twilight_model::id::marker::{ChannelMarker, MessageMarker, UserMarker, WebhookMarker};
@@ -50,6 +52,7 @@ use twilight_model::user::User;
 use twilight_model::util::ImageHash;
 
 use crate::discord_directory::Directory;
+use crate::markup::NativeEmoji;
 use crate::router::{MissingPermissions, WebhookMessage, WebhookSender};
 use crate::transform::sanitize_username;
 use crate::types::{
@@ -116,6 +119,7 @@ pub trait DiscordEvents: Send + Sync + 'static {
 
 fn intents() -> Intents {
     Intents::GUILDS
+        | Intents::GUILD_EMOJIS_AND_STICKERS
         | Intents::GUILD_MESSAGES
         | Intents::GUILD_MESSAGE_REACTIONS
         | Intents::GUILD_MESSAGE_TYPING
@@ -125,8 +129,8 @@ fn intents() -> Intents {
 /// Only these are deserialized; everything else the intents deliver is skipped
 /// as raw text. Guild creates are the large ones (full channel, role and
 /// emoji lists) and are wanted for the [`Directory`]: one per server on
-/// connect, kept only as names and newest message ids, then dropped. With
-/// them the portal's resident memory stayed at ~385MB (2026-10-16).
+/// connect, kept only as names and ids, then dropped. With them the portal's
+/// resident memory stayed at ~385MB (2026-10-16).
 fn wanted_events() -> EventTypeFlags {
     EventTypeFlags::READY
         | EventTypeFlags::MESSAGE_CREATE
@@ -138,6 +142,7 @@ fn wanted_events() -> EventTypeFlags {
         | EventTypeFlags::GUILD_CREATE
         | EventTypeFlags::GUILD_UPDATE
         | EventTypeFlags::GUILD_DELETE
+        | EventTypeFlags::GUILD_EMOJIS_UPDATE
         | EventTypeFlags::CHANNEL_CREATE
         | EventTypeFlags::CHANNEL_UPDATE
         | EventTypeFlags::CHANNEL_DELETE
@@ -514,6 +519,11 @@ impl WebhookSender for DiscordAdapter {
         Ok(Some(response.model().await?.content))
     }
 
+    fn server_emoji(&self, link: &ChannelLink, name: &str) -> Option<NativeEmoji> {
+        let (id, animated) = self.directory().emoji(link.discord_guild_id.parse().ok()?, name)?;
+        Some((id.to_string(), animated))
+    }
+
     /// React as the bot account (webhooks cannot react). Unicode emoji go
     /// as-is; a custom one arrives as `name:id`.
     async fn react(&self, link: &ChannelLink, discord_message_id: &str, emoji: &str) -> anyhow::Result<()> {
@@ -725,6 +735,12 @@ fn text_channel(channel: &Channel) -> Option<(u64, String, Option<u64>)> {
         .then(|| (channel.id.get(), channel.name.clone().unwrap_or_default(), channel.last_message_id.map(|m| m.get())))
 }
 
+/// The emoji a webhook's message may show: none lost with a server's boosts,
+/// managed by an integration, or kept to certain roles.
+fn usable(emoji: &[Emoji]) -> impl Iterator<Item = (String, u64, bool)> {
+    emoji.iter().filter(|e| e.available && !e.managed && e.roles.is_empty()).map(|e| (e.name.clone(), e.id.get(), e.animated))
+}
+
 fn channel_changed(d: &mut Directory, c: &Channel) {
     match (text_channel(c), c.guild_id) {
         (Some((id, name, last)), Some(guild)) => d.channel_upserted(guild.get(), id, name, last),
@@ -736,10 +752,14 @@ fn update_directory(adapter: &DiscordAdapter, event: &Event) {
     let mut d = adapter.directory();
     match event {
         Event::GuildCreate(created) => match created.as_ref() {
-            GuildCreate::Available(guild) => d.guild_created(guild.id.get(), guild.name.clone(), guild.channels.iter().filter_map(text_channel)),
+            GuildCreate::Available(guild) => {
+                d.guild_created(guild.id.get(), guild.name.clone(), guild.channels.iter().filter_map(text_channel));
+                d.emoji_listed(guild.id.get(), usable(&guild.emojis));
+            }
             GuildCreate::Unavailable(guild) => d.guild_unavailable(guild.id.get()),
         },
         Event::GuildUpdate(updated) => d.guild_renamed(updated.id.get(), updated.name.clone()),
+        Event::GuildEmojisUpdate(updated) => d.emoji_listed(updated.guild_id.get(), usable(&updated.emojis)),
         // An outage (unavailable) keeps what we knew; leaving or deletion does not.
         Event::GuildDelete(deleted) if deleted.unavailable != Some(true) => d.guild_removed(deleted.id.get()),
         Event::ChannelCreate(c) => channel_changed(&mut d, &c.0),
@@ -776,6 +796,8 @@ fn dispatch(adapter: &Arc<DiscordAdapter>, event: Event) {
             let inbound = to_inbound(&message);
             tokio::spawn(async move { events.on_message(inbound).await });
         }
+        // Discord sends one when a link's preview loads too, which is no edit.
+        Event::MessageUpdate(updated) if updated.0.edited_timestamp.is_none() => {}
         Event::MessageUpdate(updated) => {
             // A full message since API v10; twilight 0.17 models it as one.
             let inbound = to_inbound(&updated.0);
@@ -1061,6 +1083,19 @@ mod tests {
         let mentions = to_inbound(&m).mentions;
         assert_eq!(mentions[0], DiscordMentionIn { id: "1".into(), display: "Ally".into() });
         assert_eq!(mentions[1], DiscordMentionIn { id: "2".into(), display: "bob".into() });
+    }
+
+    #[test]
+    fn only_emoji_anyone_may_use_are_listed() {
+        let emoji = |id: &str, extra: Value| {
+            let mut e = json!({ "id": id, "name": format!("e{id}"), "available": true, "managed": false, "animated": false, "roles": [], "require_colons": true });
+            for (k, v) in extra.as_object().unwrap() {
+                e[k] = v.clone();
+            }
+            serde_json::from_value::<Emoji>(e).unwrap()
+        };
+        let all = [emoji("1", json!({ "animated": true })), emoji("2", json!({ "available": false })), emoji("3", json!({ "managed": true })), emoji("4", json!({ "roles": ["9"] }))];
+        assert_eq!(usable(&all).collect::<Vec<_>>(), [("e1".to_owned(), 1, true)]);
     }
 
     #[test]

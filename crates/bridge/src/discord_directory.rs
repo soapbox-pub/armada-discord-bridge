@@ -1,5 +1,5 @@
 //! What the gateway has told us about the servers and text channels the bot is
-//! in: their names, and each channel's newest message id.
+//! in: their names, each channel's newest message id, and each server's emoji.
 //!
 //! Discord pushes all of it — a GUILD_CREATE per server on connect, then
 //! updates — and a boot used to fetch the same facts over REST, three calls per
@@ -7,8 +7,8 @@
 //! global limit of 50 a second, every restart.
 //!
 //! Bounded on purpose (see the discord module on why there is no gateway
-//! cache): one entry per server and per text channel the bot can see, removed
-//! when they go. No messages, users or members.
+//! cache): one entry per server, text channel the bot can see and emoji,
+//! removed when they go. No messages, users or members.
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,6 +22,9 @@ struct Channel {
 pub struct Directory {
     guilds: HashMap<u64, String>,
     channels: HashMap<u64, Channel>,
+    /// server -> name -> an emoji anyone there may use: its id, and whether
+    /// it's animated.
+    emoji: HashMap<u64, HashMap<String, (u64, bool)>>,
     /// Servers READY listed whose GUILD_CREATE has not arrived yet.
     pending: HashSet<u64>,
 }
@@ -51,6 +54,16 @@ impl Directory {
         }
     }
 
+    /// GUILD_CREATE or GUILD_EMOJIS_UPDATE: all of a server's emoji. Of two
+    /// with one name, the first listed keeps it.
+    pub fn emoji_listed(&mut self, guild: u64, emoji: impl IntoIterator<Item = (String, u64, bool)>) {
+        let mut by_name = HashMap::new();
+        for (name, id, animated) in emoji {
+            by_name.entry(name).or_insert((id, animated));
+        }
+        self.emoji.insert(guild, by_name);
+    }
+
     pub fn guild_renamed(&mut self, guild: u64, name: String) {
         if let Some(known) = self.guilds.get_mut(&guild) {
             *known = name;
@@ -61,6 +74,7 @@ impl Directory {
     pub fn guild_removed(&mut self, guild: u64) {
         self.pending.remove(&guild);
         self.guilds.remove(&guild);
+        self.emoji.remove(&guild);
         self.channels.retain(|_, c| c.guild != guild);
     }
 
@@ -90,6 +104,10 @@ impl Directory {
 
     pub fn guild_name(&self, guild: u64) -> Option<&str> {
         self.guilds.get(&guild).map(String::as_str)
+    }
+
+    pub fn emoji(&self, guild: u64, name: &str) -> Option<(u64, bool)> {
+        self.emoji.get(&guild)?.get(name).copied()
     }
 
     /// The newest message the channel has had, as far as the gateway has said;
@@ -178,6 +196,18 @@ mod tests {
         // Messages in channels it does not describe (threads, DMs) add nothing.
         d.message_created(99, 7);
         assert_eq!(d.len(), (1, 2));
+    }
+
+    #[test]
+    fn knows_a_servers_emoji_as_last_listed() {
+        let mut d = loaded();
+        d.emoji_listed(1, [("wave".into(), 5, false), ("wave".into(), 6, true), ("dance".into(), 7, true)]);
+        assert_eq!((d.emoji(1, "wave"), d.emoji(1, "dance")), (Some((5, false)), Some((7, true))));
+        assert_eq!((d.emoji(1, "Wave"), d.emoji(2, "wave")), (None, None));
+        d.emoji_listed(1, [("dance".into(), 8, false)]);
+        assert_eq!((d.emoji(1, "wave"), d.emoji(1, "dance")), (None, Some((8, false))));
+        d.guild_removed(1);
+        assert_eq!(d.emoji(1, "dance"), None);
     }
 
     #[test]

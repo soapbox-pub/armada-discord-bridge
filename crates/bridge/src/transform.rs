@@ -155,7 +155,7 @@ pub fn split_for_discord(content: &str, max: usize) -> Vec<String> {
             .rfind('\n')
             .filter(|&b| past_half(b))
             .or_else(|| window.rfind(' ').filter(|&b| past_half(b)))
-            .unwrap_or(end);
+            .unwrap_or_else(|| before_markup(window));
         parts.push(rest[..cut].to_owned());
         rest = &rest[cut..];
         rest = rest.strip_prefix(['\n', ' ']).unwrap_or(rest);
@@ -164,6 +164,14 @@ pub fn split_for_discord(content: &str, max: usize) -> Vec<String> {
         parts.push(rest.to_owned());
     }
     parts
+}
+
+/// Where `window` ends, or where an emoji, mention or time it cuts short
+/// (`<:name:id>`) starts: half of one shows as its raw text.
+fn before_markup(window: &str) -> usize {
+    const LONGEST: usize = 64;
+    let cut = window.rfind('<').filter(|&open| open > 0 && window.len() - open < LONGEST && !window[open..].contains('>'));
+    cut.unwrap_or(window.len())
 }
 
 /// Discord rejects webhook usernames <2 or >80 chars or containing "discord"
@@ -291,6 +299,14 @@ mod tests {
         assert_eq!(split_for_discord("aaaaaa bbbbbbb", 10), vec!["aaaaaa", "bbbbbbb"]);
         // A boundary before the halfway mark is ignored: hard cut.
         assert_eq!(split_for_discord("aa bbbbbbbbbbbb", 10), vec!["aa bbbbbbb", "bbbbb"]);
+    }
+
+    #[test]
+    fn split_keeps_an_emoji_whole() {
+        let run = "<:wave:123>".repeat(3);
+        assert_eq!(split_for_discord(&run, 15), vec!["<:wave:123>"; 3]);
+        assert_eq!(split_for_discord("a<bbbbbbbbbbbbbbb", 10), vec!["a", "<bbbbbbbbb", "bbbbbb"], "cut before what may be one, once");
+        assert_eq!(split_for_discord(&format!("a<{}", "b".repeat(100)), 90)[0].len(), 90, "nothing so long is one");
     }
 
     #[test]

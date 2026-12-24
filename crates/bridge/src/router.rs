@@ -9,16 +9,18 @@
 //!  2. identity: never bridge a Concord rumor authored by one of our puppets,
 //!     and never bridge a rumor we already have a mapping row for.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use concord::community::ChannelView;
+use concord::emoji::{attachment_imetas, with_edited_emoji};
 use concord::guestbook::{OwnNickname, Picture, WantedPicture};
 use concord::judge::{FUTURE_HOLD_MS, Verdict, is_beyond_horizon, is_held_ahead};
 use concord::kinds;
+use concord::times::take_times;
 use nostr::prelude::Keys;
 use regex::Regex;
 
@@ -30,8 +32,8 @@ use crate::imeta::{
 };
 use crate::klipy::{GifResolver, klipy_item};
 use crate::markup::{
-    apply_custom_emoji, concord_custom_emoji_to_discord, custom_emoji_tags, discord_emoji_url, escape_markdown, reaction_emoji,
-    strip_attached_urls, upgrade_gif_embed,
+    NativeEmoji, custom_emoji_tags, discord_emoji_url, draw_natively, escape_markdown, native_reaction, reaction_emoji, strip_attached_urls,
+    upgrade_gif_embed,
 };
 use crate::net::{Prober, SafeProber};
 use crate::profiles::{Profile, ProfileResolver, fallback_profile};
@@ -75,6 +77,9 @@ const MAX_IMETA_TOTAL_BYTES: usize = 25 * 1024 * 1024;
 /// amplifier in the bridge. Ten parts is 20,000 characters — far past any real
 /// chat message, and a tenth of the worst case.
 const MAX_DISCORD_PARTS: usize = 10;
+
+/// Messages whose edits are drawn from what they carried, per channel at most.
+const REMEMBERED: usize = 100;
 
 /// Inbound rumors allowed to queue for one bridged channel before new ones are
 /// dropped. Deep enough that a legitimate burst or a catch-up backfill never
@@ -172,6 +177,20 @@ pub trait WebhookSender: Send + Sync {
     async fn content(&self, _link: &ChannelLink, _discord_message_id: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
+    /// The server's own emoji of this name, when it has one anyone there may use.
+    fn server_emoji(&self, _link: &ChannelLink, _name: &str) -> Option<NativeEmoji> {
+        None
+    }
+}
+
+/// What a mirrored Armada message carried that an edit of it leaves out: an
+/// edit brings its text, and only the emoji of that.
+#[derive(Clone, Default)]
+struct Carried {
+    /// Its `emoji` and `imeta` tags, as its edits so far leave them.
+    tags: Vec<Vec<String>>,
+    /// Links that left its text, posted as files.
+    files: Vec<String>,
 }
 
 /// How a reply's first line starts: it names the message the reply answers
@@ -238,6 +257,8 @@ pub struct BridgeRouter {
     queued: AtomicUsize,
     /// What Armada holds, judged again as things move.
     held: Mutex<Held>,
+    /// What the newest mirrored messages carried, by rumor id, for their edits.
+    carried: Mutex<VecDeque<(String, Carried)>>,
 }
 
 /// Judge `router`'s held chats again whenever its client's reading of the
@@ -287,7 +308,27 @@ impl BridgeRouter {
             chat_queue: tokio::sync::Mutex::new(()),
             queued: AtomicUsize::new(0),
             held: Mutex::default(),
+            carried: Mutex::default(),
         }
+    }
+
+    fn carried(&self, rumor_id: &str) -> Carried {
+        let carried = self.carried.lock().unwrap_or_else(|e| e.into_inner());
+        carried.iter().find(|(id, _)| id == rumor_id).map(|(_, c)| c.clone()).unwrap_or_default()
+    }
+
+    /// Remember what a mirrored message carries, where edits cross at all.
+    fn remember(&self, rumor_id: &str, mut now: Carried) {
+        now.tags.retain(|t| t.first().is_some_and(|n| n == "emoji" || n == "imeta"));
+        if !self.options.bridge_edits || (now.tags.is_empty() && now.files.is_empty()) {
+            return;
+        }
+        let mut carried = self.carried.lock().unwrap_or_else(|e| e.into_inner());
+        carried.retain(|(id, _)| id != rumor_id);
+        if carried.len() == REMEMBERED {
+            carried.pop_front();
+        }
+        carried.push_back((rumor_id.to_owned(), now));
     }
 
     /// Judge what Armada held again: what stands now is mirrored as a late
@@ -557,10 +598,11 @@ impl BridgeRouter {
         };
         self.tag_embed_media(&source, &mut tags);
         let attachments = self.rehost_attachments(&source, &puppet.keys, &mut tags).await;
-        let content = discord_to_concord(&DiscordInboundMessage { attachments, ..source });
+        let (content, times) = take_times(&discord_to_concord(&DiscordInboundMessage { attachments, ..source }));
         if content.is_empty() {
             return Ok(None);
         }
+        tags.extend(times);
 
         self.publish_puppet_join(&msg.author.id, &puppet.keys, msg.timestamp_ms).await;
         if let Err(error) = self.sync_puppet_nickname(&msg.author, &puppet.keys).await {
@@ -628,15 +670,21 @@ impl BridgeRouter {
             return Ok(None);
         }
         let Some(channel) = self.channel(link) else { return Ok(None) };
-        let content = discord_to_concord(msg);
-        if content.is_empty() {
+        // Files rehosted with the message still show below an edit's text, by
+        // the message's own `imeta`: named in the text too, they'd show twice.
+        let rehosted = self.options.blobs.is_some() && !msg.attachments.is_empty();
+        let text = if rehosted { discord_to_concord(&DiscordInboundMessage { attachments: vec![], ..msg.clone() }) } else { discord_to_concord(msg) };
+        let (content, times) = take_times(&text);
+        if content.is_empty() && !rehosted {
             return Ok(None);
         }
         let puppet = self.puppets.get(&row.author_ref)?;
         if self.refused(&channel, &puppet.keys, kinds::EDIT, link).await {
             return Ok(None);
         }
-        let tags = vec![vec!["e".into(), row.concord_rumor_id.clone()], proxy_tag(&msg.guild_id, &msg.channel_id, &msg.id)];
+        let mut tags = vec![vec!["e".into(), row.concord_rumor_id.clone()], proxy_tag(&msg.guild_id, &msg.channel_id, &msg.id)];
+        tags.extend(custom_emoji_tags(&msg.content));
+        tags.extend(times);
         let send = SendChat { content, author: &puppet.keys, kind: kinds::EDIT, tags, ms: None };
         let (rumor, _) = self.client.send_chat(&channel, send).await?;
         Ok(Some(rumor.id))
@@ -827,8 +875,7 @@ impl BridgeRouter {
 
         let profile = self.author_profile(author).await;
         let (files, urls) = self.files_from_imeta(chat).await;
-        let names = self.discord_names(chat.content()).await;
-        let mut text = apply_custom_emoji(&concord_to_discord_naming(&strip_attached_urls(chat.content(), &urls), |pk| names.get(pk).cloned()), chat.tags());
+        let mut text = self.discord_text(link, chat.content(), chat.tags(), &urls).await;
         if let Some(line) = self.reply_line(chat, link).await? {
             text = if text.is_empty() { line } else { format!("{line}\n{text}") };
         }
@@ -880,7 +927,16 @@ impl BridgeRouter {
                 .await?;
             ids.push(discord_message_id);
         }
+        self.remember(chat.rumor_id(), Carried { tags: chat.tags().to_vec(), files: urls });
         Ok(ids)
+    }
+
+    /// An Armada message's text as Discord shows it: times and emoji drawn as
+    /// Discord's own, no link to a file posted with it, and mentions by name.
+    async fn discord_text(&self, link: &ChannelLink, content: &str, tags: &[Vec<String>], files: &[String]) -> String {
+        let text = strip_attached_urls(&draw_natively(content, tags, |name| self.webhooks.server_emoji(link, name)), files);
+        let names = self.discord_names(content).await;
+        concord_to_discord_naming(&text, |pk| names.get(pk).cloned())
     }
 
     /// Kind 5 -> remove every mapped Discord part. Honored for the rumor's own
@@ -941,11 +997,9 @@ impl BridgeRouter {
             return Ok(()); // relay echo
         }
         let Some(target) = first_tag_value(chat.tags(), "e") else { return Ok(()) };
-        // Unicode maps directly; an Armada custom emoji maps back only when its
-        // image is a Discord CDN emoji (i.e. originally bridged from Discord).
-        let Some(emoji) = reaction_emoji(chat.content()).or_else(|| concord_custom_emoji_to_discord(chat.tags())) else {
-            return Ok(());
-        };
+        // Unicode maps directly; an Armada custom emoji only onto one Discord has.
+        let native = || native_reaction(chat.content(), chat.tags(), |name| self.webhooks.server_emoji(link, name));
+        let Some(emoji) = reaction_emoji(chat.content()).or_else(native) else { return Ok(()) };
         let rows = self.store.by_rumor_id(target).await?;
         let Some(row) = rows.iter().find(|r| r.part_index == 0).or(rows.first()) else { return Ok(()) };
         self.webhooks.react(link, &row.discord_message_id, &emoji).await?;
@@ -974,8 +1028,12 @@ impl BridgeRouter {
         if first.origin != Origin::Concord || first.author_ref != chat.author() {
             return Ok(());
         }
-        let names = self.discord_names(chat.content()).await;
-        let mut text = concord_to_discord_naming(chat.content(), |pk| names.get(pk).cloned());
+        let mut carried = self.carried(target);
+        carried.tags = with_edited_emoji(&carried.tags, chat.tags(), chat.content());
+        self.remember(target, carried.clone());
+        // Times count the edited text's characters, so only the edit's own mark it.
+        carried.tags.extend(chat.tags().iter().filter(|t| t.first().is_some_and(|n| n == "time")).cloned());
+        let mut text = self.discord_text(link, chat.content(), &carried.tags, &carried.files).await;
         // A reply keeps the line naming what it answers: an edit's tags don't say.
         if let Ok(Some(shown)) = self.webhooks.content(link, &first.discord_message_id).await
             && let Some(line) = shown.lines().next().filter(|l| l.starts_with(REPLY_LINE))
@@ -1241,10 +1299,7 @@ impl BridgeRouter {
         // is retained until the whole rumor is sent, so this is the bound that
         // keeps the process alive.
         let mut held = 0usize;
-        for tag in chat.tags() {
-            if tag.first().map(String::as_str) != Some("imeta") {
-                continue;
-            }
+        for tag in attachment_imetas(chat.tags()) {
             if attempted >= MAX_IMETA_DOWNLOADS {
                 break;
             }
