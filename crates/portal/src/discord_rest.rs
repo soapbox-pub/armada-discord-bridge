@@ -249,6 +249,8 @@ pub struct RestMediaRef {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct RestEmbed {
+    #[serde(rename = "type", default)]
+    pub kind: String,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -594,12 +596,7 @@ pub fn rest_to_inbound(message: &RestMessage, guild_id: &str, channel_id: &str) 
         embeds: message
             .embeds
             .iter()
-            .map(|e| EmbedIn {
-                url: e.url.clone(),
-                media_url: [&e.video, &e.image, &e.thumbnail]
-                    .into_iter()
-                    .find_map(|m| m.as_ref().and_then(|m| m.url.clone())),
-            })
+            .map(|e| EmbedIn::new(&e.kind, e.url.clone(), [&e.video, &e.image, &e.thumbnail].map(|m| m.as_ref()?.url.as_deref())))
             .collect(),
         mentions: message
             .mentions
@@ -762,7 +759,10 @@ mod tests {
             "id": "5", "type": 19, "content": "hi", "timestamp": "2026-09-23T17:00:00.123000+00:00",
             "author": {"id": "42", "username": "user", "global_name": "", "avatar": "av", "bot": true},
             "attachments": [{"url": "https://cdn/x.png", "filename": "x.png", "size": 3}],
-            "embeds": [{"url": "https://tenor/x", "image": {"url": "https://img"}, "thumbnail": {"url": "https://thumb"}}],
+            "embeds": [
+                {"type": "gifv", "url": "https://tenor/x", "image": {"url": "https://img"}, "thumbnail": {"url": "https://thumb"}},
+                {"type": "article", "url": "https://news/x", "thumbnail": {"url": "https://news/x.png"}}
+            ],
             "mentions": [{"id": "7", "username": "bob", "global_name": "Bob"}],
             "message_reference": {"message_id": "4"},
             "application_id": null
@@ -779,6 +779,7 @@ mod tests {
         assert_eq!(inbound.application_id, None);
         assert_eq!(inbound.attachments[0].filename.as_deref(), Some("x.png"));
         assert_eq!(inbound.embeds[0].media_url.as_deref(), Some("https://img"));
+        assert_eq!(inbound.embeds[1].media_url, None, "a page's preview isn't its link");
         assert_eq!(inbound.mentions[0].display, "Bob");
     }
 

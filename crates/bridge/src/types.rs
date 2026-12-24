@@ -42,6 +42,22 @@ pub struct EmbedIn {
     pub media_url: Option<String>,
 }
 
+impl EmbedIn {
+    /// Discord's embed of `kind`, with its video, image and thumbnail. Only a
+    /// GIF's (`gifv`) media stands for its link: any other embed's is a preview
+    /// of a page, and putting it in the link's place would lose the link.
+    pub fn new(kind: &str, url: Option<String>, media: [Option<&str>; 3]) -> EmbedIn {
+        let is_gif = |u: &&str| {
+            let path = u.split(['?', '#']).next().unwrap_or_default();
+            path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(b".gif")
+        };
+        let mut media = media.into_iter().flatten().filter(|u| kind == "gifv" && !u.is_empty());
+        // An actual .gif first, so Armada shows it moving.
+        let media_url = media.clone().find(is_gif).or_else(|| media.next()).map(str::to_owned);
+        EmbedIn { url, media_url }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscordInboundMessage {
     pub id: String,

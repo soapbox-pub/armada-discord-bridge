@@ -895,20 +895,12 @@ fn mention_ref(mention: &Mention) -> DiscordMentionIn {
 }
 
 fn embed_in(embed: &Embed) -> EmbedIn {
-    static GIF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\.gif(\?|$)").unwrap());
-    let urls: Vec<&str> = [
+    let media = [
         embed.video.as_ref().and_then(|v| v.url.as_deref()),
         embed.image.as_ref().map(|i| i.url.as_str()),
         embed.thumbnail.as_ref().map(|t| t.url.as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|u| !u.is_empty())
-    .collect();
-    // Prefer an actual .gif so Armada inlines motion; mp4 renders as video
-    // or falls back to a direct-media link either way.
-    let media_url = urls.iter().find(|u| GIF.is_match(u)).or(urls.first()).map(|u| (*u).to_owned());
-    EmbedIn { url: embed.url.clone(), media_url }
+    ];
+    EmbedIn::new(&embed.kind, embed.url.clone(), media)
 }
 
 pub fn to_inbound(m: &Message) -> DiscordInboundMessage {
@@ -1034,7 +1026,7 @@ mod tests {
     }
 
     #[test]
-    fn embed_media_prefers_gif_then_first_present() {
+    fn only_a_gifs_media_stands_for_its_link_and_a_real_gif_first() {
         let m = message(json!({ "embeds": [
             {
                 "type": "gifv",
@@ -1042,14 +1034,22 @@ mod tests {
                 "video": { "url": "https://media.tenor.com/x.mp4" },
                 "thumbnail": { "url": "https://media.tenor.com/x.GIF?ex=1" },
             },
-            { "type": "image", "image": { "url": "https://i.example/a.png" }, "thumbnail": { "url": "https://i.example/b.png" } },
-            { "type": "link", "url": "https://example.com" },
+            {
+                "type": "gifv",
+                "url": "https://klipy.com/gifs/dog-1",
+                "video": { "url": "https://static.klipy.com/x.mp4" },
+                "thumbnail": { "url": "https://static.klipy.com/x.png?a=.gif" },
+            },
+            // A page's preview isn't its link.
+            { "type": "article", "url": "https://example.com/news", "thumbnail": { "url": "https://example.com/news.gif" } },
+            { "type": "video", "url": "https://youtu.be/1", "video": { "url": "https://www.youtube.com/embed/1" } },
         ] }));
         let embeds = to_inbound(&m).embeds;
         assert_eq!(embeds[0].media_url.as_deref(), Some("https://media.tenor.com/x.GIF?ex=1"));
         assert_eq!(embeds[0].url.as_deref(), Some("https://tenor.com/view/cat-123"));
-        assert_eq!(embeds[1].media_url.as_deref(), Some("https://i.example/a.png"));
-        assert_eq!(embeds[2], EmbedIn { url: Some("https://example.com".into()), media_url: None });
+        assert_eq!(embeds[1].media_url.as_deref(), Some("https://static.klipy.com/x.mp4"));
+        assert_eq!(embeds[2], EmbedIn { url: Some("https://example.com/news".into()), media_url: None });
+        assert_eq!(embeds[3], EmbedIn { url: Some("https://youtu.be/1".into()), media_url: None });
     }
 
     #[test]
