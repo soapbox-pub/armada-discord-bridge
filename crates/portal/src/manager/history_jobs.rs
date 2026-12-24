@@ -72,7 +72,6 @@ impl BridgeManager {
     }
 
     async fn copy_discord_history(&self, rb: &Arc<Running>, history: &Value) -> anyhow::Result<u64> {
-        let router = rb.router().context("the bridge is not routing")?;
         if self.env.discord_bot_token.is_empty() {
             bail!("bot token not configured");
         }
@@ -85,9 +84,7 @@ impl BridgeManager {
         let messages = newest_messages(&page_before, cursor, HISTORY_MESSAGE_CAP as usize).await?;
         let mut imported = history["imported"].as_u64().unwrap_or(0);
         for message in messages {
-            if !self.is_live(&rb.id) {
-                bail!("the bridge stopped");
-            }
+            let router = self.routing(&rb.id).context("the bridge stopped")?;
             match copy_discord_message(&self.pool, &router, &rb.link, &message, RELAY_RETRY).await? {
                 Copied::Skipped => continue,
                 Copied::Present => {}
@@ -102,20 +99,17 @@ impl BridgeManager {
     }
 
     async fn copy_armada_history(&self, rb: &Arc<Running>, history: &Value) -> anyhow::Result<u64> {
-        let router = rb.router().context("the bridge is not routing")?;
         let adapter = self.adapter().ok_or(GatewayUnavailable)?;
         let (chats, _) = rb.client.backfill_channel(&rb.channel(), 0, ARMADA_HISTORY_CAP).await?;
-        let chats: Vec<_> = chats.into_iter().filter(|c| c.kind() != concord::kinds::TYPING).collect();
-        let messages = chats.iter().filter(|c| matches!(c.kind(), concord::kinds::MESSAGE | concord::kinds::COMMENT)).count();
-        let (Some(first), Some(last)) = (chats.first(), chats.last()) else { return Ok(0) };
-        if messages == 0 {
-            return Ok(0);
-        }
+        let chats = self.routing(&rb.id).context("the bridge stopped")?.without_deleted(chats, &rb.link);
+        let messages: Vec<_> = chats.iter().filter(|c| matches!(c.kind(), concord::kinds::MESSAGE | concord::kinds::COMMENT)).collect();
+        let (Some(first), Some(last)) = (messages.first(), messages.last()) else { return Ok(0) };
         let channel = &rb.link.discord_channel_id;
         let mut copied = history["imported"].as_u64().unwrap_or(0);
         let opening = if copied == 0 {
             format!(
-                "Copying {messages} earlier messages from Armada, first posted between {} and {}. Discord shows them as sent today.",
+                "Copying {} earlier messages from Armada, first posted between {} and {}. Discord shows them as sent today.",
+                messages.len(),
                 utc_date(first.ms),
                 utc_date(last.ms)
             )
@@ -123,10 +117,8 @@ impl BridgeManager {
             "Continuing the copy of earlier Armada messages.".to_owned()
         };
         let _ = adapter.notice(channel, &opening).await;
-        for chat in &chats {
-            if !self.is_live(&rb.id) {
-                bail!("the bridge stopped");
-            }
+        for chat in chats.iter().filter(|c| c.kind() != concord::kinds::TYPING) {
+            let router = self.routing(&rb.id).context("the bridge stopped")?;
             // Already-mirrored rumors come back empty: the router dedupes on
             // the mapping table, which is also what makes a resumed copy safe.
             match router.on_concord_chat(chat, &rb.link).await {

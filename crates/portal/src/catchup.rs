@@ -10,8 +10,8 @@ use crate::discord_rest::{RestMessage, parse_timestamp_ms};
 
 #[async_trait]
 pub trait CatchUpIo: Send + Sync {
-    /// One page strictly after `after_id`, newest first; None if unreadable.
-    async fn fetch_after(&self, after_id: &str) -> Option<Vec<RestMessage>>;
+    /// One page strictly after `after_id`, newest first; None if the bot may not read there.
+    async fn fetch_after(&self, after_id: &str) -> anyhow::Result<Option<Vec<RestMessage>>>;
     /// Whether this message already has a mapping row (mirrored before).
     async fn already_mirrored(&self, message_id: &str) -> bool;
     /// Mirror one message; true when it was published.
@@ -59,14 +59,14 @@ pub async fn replay_discord_since<Io: CatchUpIo + ?Sized>(
     live_from_ms: i64,
     max: usize,
     io: &Io,
-) -> CatchUpResult {
+) -> anyhow::Result<CatchUpResult> {
     let mut after = anchor_id.to_owned();
     let mut mirrored = 0;
     let mut seen = 0;
     let done = |mirrored, capped, after: &str| CatchUpResult { mirrored, capped, read_to: (after != anchor_id).then(|| after.to_owned()) };
     loop {
-        let Some(page) = io.fetch_after(&after).await.filter(|p| !p.is_empty()) else {
-            return done(mirrored, false, &after);
+        let Some(page) = io.fetch_after(&after).await?.filter(|p| !p.is_empty()) else {
+            return Ok(done(mirrored, false, &after));
         };
         // Pages arrive newest first; replay oldest first so reply targets exist
         // by the time a message cites them.
@@ -76,10 +76,10 @@ pub async fn replay_discord_since<Io: CatchUpIo + ?Sized>(
             // An unparseable timestamp is not evidence the message is live, so
             // it replays, as it did under the TypeScript `Date.parse` (NaN).
             if parse_timestamp_ms(&message.timestamp).is_some_and(|ms| ms >= live_from_ms) {
-                return done(mirrored, false, &after);
+                return Ok(done(mirrored, false, &after));
             }
             if seen >= max {
-                return done(mirrored, true, &after);
+                return Ok(done(mirrored, true, &after));
             }
             seen += 1;
             after.clone_from(&message.id);
@@ -97,7 +97,7 @@ pub async fn replay_discord_since<Io: CatchUpIo + ?Sized>(
             }
         }
         if page.len() < PAGE_SIZE {
-            return done(mirrored, false, &after);
+            return Ok(done(mirrored, false, &after));
         }
     }
 }
@@ -141,6 +141,8 @@ mod tests {
         /// Ids `mirror` reports as not published (e.g. empty after conversion).
         unpublishable: Vec<String>,
         unreadable: bool,
+        /// How many pages come before one Discord fails to answer with.
+        fails_after: Option<usize>,
         published: Mutex<Vec<String>>,
         fetches: Mutex<Vec<String>>,
     }
@@ -157,17 +159,18 @@ mod tests {
 
     #[async_trait]
     impl CatchUpIo for Channel {
-        async fn fetch_after(&self, after_id: &str) -> Option<Vec<RestMessage>> {
+        async fn fetch_after(&self, after_id: &str) -> anyhow::Result<Option<Vec<RestMessage>>> {
             if self.unreadable {
-                return None;
+                return Ok(None);
             }
+            anyhow::ensure!(self.fails_after != Some(self.fetches.lock().unwrap().len()), "500 Internal Server Error");
             self.fetches.lock().unwrap().push(after_id.to_owned());
             let after = snowflake(after_id);
             let mut page: Vec<RestMessage> = self.messages.iter().filter(|m| snowflake(&m.id) > after).cloned().collect();
             page.sort_by_key(|m| snowflake(&m.id));
             page.truncate(100);
             page.reverse();
-            Some(page)
+            Ok(Some(page))
         }
 
         async fn already_mirrored(&self, id: &str) -> bool {
@@ -195,7 +198,7 @@ mod tests {
     #[tokio::test]
     async fn replays_everything_after_the_anchor_oldest_first_across_pages() {
         let ch = Channel::new(range(1, 250));
-        let result = replay_discord_since("10", t0() + 10_000_000, 500, &ch).await;
+        let result = replay_discord_since("10", t0() + 10_000_000, 500, &ch).await.unwrap();
         assert_eq!(ch.published(), ids(&range(11, 250)));
         assert_eq!(result, CatchUpResult { mirrored: 240, capped: false, read_to: Some("250".into()) });
         // Each page picks up after the newest id of the one before.
@@ -206,7 +209,7 @@ mod tests {
     async fn stops_at_the_live_cutoff_leaving_later_messages_to_the_gateway() {
         let ch = Channel::new(range(1, 50));
         // Message 30 was posted at T0+30s: the moment routing attached.
-        let result = replay_discord_since("0", t0() + 30_000, 500, &ch).await;
+        let result = replay_discord_since("0", t0() + 30_000, 500, &ch).await.unwrap();
         assert_eq!(ch.published(), ids(&range(1, 29)));
         // Not past the cutoff: the live path owns message 30 onward.
         assert_eq!(result.read_to.as_deref(), Some("29"));
@@ -224,7 +227,7 @@ mod tests {
                 RestMessage { kind: 19, ..msg(5) },
             ])
         };
-        let result = replay_discord_since("0", t0() + 10_000_000, 500, &ch).await;
+        let result = replay_discord_since("0", t0() + 10_000_000, 500, &ch).await.unwrap();
         assert_eq!(ch.published(), vec!["1", "5"]);
         assert_eq!(result.mirrored, 2);
         // Read past everything, skipped or not, so a channel whose newest
@@ -235,7 +238,7 @@ mod tests {
     #[tokio::test]
     async fn reads_at_most_max_messages_and_says_so() {
         let ch = Channel::new(range(1, 300));
-        let result = replay_discord_since("0", t0() + 10_000_000, 120, &ch).await;
+        let result = replay_discord_since("0", t0() + 10_000_000, 120, &ch).await.unwrap();
         assert_eq!(ch.published(), ids(&range(1, 120)));
         assert!(result.capped);
         // The next replay continues where this one stopped.
@@ -245,14 +248,25 @@ mod tests {
     #[tokio::test]
     async fn counts_only_messages_the_router_actually_published() {
         let ch = Channel { unpublishable: vec!["2".into()], ..Channel::new(range(1, 3)) };
-        let result = replay_discord_since("0", t0() + 10_000_000, 500, &ch).await;
+        let result = replay_discord_since("0", t0() + 10_000_000, 500, &ch).await.unwrap();
         assert_eq!(result.mirrored, 2);
     }
 
     #[tokio::test]
     async fn does_nothing_for_a_channel_it_cannot_read() {
         let ch = Channel { unreadable: true, ..Channel::default() };
-        let result = replay_discord_since("0", t0(), 500, &ch).await;
+        let result = replay_discord_since("0", t0(), 500, &ch).await.unwrap();
         assert_eq!(result, CatchUpResult { mirrored: 0, capped: false, read_to: None });
+    }
+
+    #[tokio::test]
+    async fn a_page_that_fails_is_no_end() {
+        let ch = Channel { fails_after: Some(1), ..Channel::new(range(1, 150)) };
+        replay_discord_since("0", t0() + 10_000_000, 500, &ch).await.unwrap_err();
+        assert_eq!(ch.published(), ids(&range(1, 100)));
+        // Read again from the start, it posts nothing twice.
+        let ch = Channel { fails_after: None, ..ch };
+        assert_eq!(replay_discord_since("0", t0() + 10_000_000, 500, &ch).await.unwrap().mirrored, 50);
+        assert_eq!(ch.published(), ids(&range(1, 150)));
     }
 }

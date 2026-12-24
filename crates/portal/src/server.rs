@@ -1181,14 +1181,19 @@ async fn bridges_list(State(st): State<AppState>, headers: HeaderMap) -> Res {
     Ok(Json(json!({ "bridges": bridges, "live": live })).into_response())
 }
 
-async fn bridge_lifecycle(st: AppState, headers: HeaderMap, id: String, act: &str) -> Res {
+async fn bridge_lifecycle(st: AppState, headers: HeaderMap, id: String, act: &'static str) -> Res {
     let session = session_or_401!(st, headers);
     let Some(row) = owned_bridge(&st, &id, &session.user.id).await? else { return Ok(err(StatusCode::NOT_FOUND, "not found")) };
-    match act {
-        "pause" => st.manager.stop(&row.bridge_id, "paused", None).await?,
-        "unlink" => st.manager.stop(&row.bridge_id, "unlinked", Some("unlinked from the portal")).await?,
-        _ => st.manager.resume(&row.bridge_id).await?,
-    }
+    // In a task of its own: this one ends with its request, as when the page is reloaded, and
+    // would leave the bridge half started or stopped.
+    let done = tokio::spawn(async move {
+        match act {
+            "pause" => st.manager.stop(&row.bridge_id, "paused", None).await,
+            "unlink" => st.manager.stop(&row.bridge_id, "unlinked", Some("unlinked from the portal")).await,
+            _ => st.manager.resume(&row.bridge_id).await,
+        }
+    });
+    done.await??;
     Ok(Json(json!({ "ok": true })).into_response())
 }
 

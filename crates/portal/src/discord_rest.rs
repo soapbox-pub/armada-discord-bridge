@@ -239,6 +239,8 @@ pub struct RestAttachment {
     pub url: String,
     #[serde(default)]
     pub filename: String,
+    #[serde(default)]
+    pub flags: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -566,7 +568,8 @@ impl DiscordRest {
     }
 }
 
-/// A REST history message -> the router's inbound shape (same as gateway).
+/// A REST history message -> the router's inbound shape, as from the gateway but for the
+/// names and avatars members go by on their server, which only the gateway tells.
 pub fn rest_to_inbound(message: &RestMessage, guild_id: &str, channel_id: &str) -> DiscordInboundMessage {
     let author = &message.author;
     DiscordInboundMessage {
@@ -591,7 +594,7 @@ pub fn rest_to_inbound(message: &RestMessage, guild_id: &str, channel_id: &str) 
         attachments: message
             .attachments
             .iter()
-            .map(|a| DiscordAttachmentIn { url: a.url.clone(), filename: Some(a.filename.clone()) })
+            .map(|a| DiscordAttachmentIn::new(&a.url, &a.filename, a.flags))
             .collect(),
         embeds: message
             .embeds
@@ -603,7 +606,6 @@ pub fn rest_to_inbound(message: &RestMessage, guild_id: &str, channel_id: &str) 
             .iter()
             .map(|m| DiscordMentionIn { id: m.id.clone(), display: display_name(m.global_name.as_deref(), &m.username) })
             .collect(),
-        ..DiscordInboundMessage::default()
     }
 }
 

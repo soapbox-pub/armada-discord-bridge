@@ -109,6 +109,11 @@ pub async fn bridge_by_id(pool: &Pool, bridge_id: &str) -> anyhow::Result<Option
     Ok(pool.get().await?.query_opt(&sql, &[&bridge_id]).await?.as_ref().map(BridgeRow::from_row))
 }
 
+/// Whether a bridge of this `status` is to run.
+fn runs(status: &str) -> bool {
+    matches!(status, "active" | "pending_confirm")
+}
+
 pub static CONFIRM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/bridge confirm ([0-9a-f]{8})$").unwrap());
 
 /// How long a bridge may keep failing to start before the failure is committed
@@ -129,10 +134,15 @@ const GATEWAY_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 /// How many bridges may be starting at once during boot; see `start_all`.
 const START_CONCURRENCY: usize = 12;
 
-/// How many deferred catch-ups run at once after a boot; see
-/// `run_deferred_catch_ups`. Two thirds of the shared hub's query slots: the
-/// starts are done, and live folds and retries still need the rest.
+/// How many catch-ups run at once. Two thirds of the shared hub's query slots: live
+/// folds and retried starts still need the rest.
 const CATCH_UP_CONCURRENCY: usize = 8;
+
+/// How often, and how soon, a bridge asks again for what was said while it was down when
+/// nobody answered.
+const CATCH_UP_RETRIES: u32 = 8;
+const CATCH_UP_RETRY_BASE: Duration = Duration::from_secs(30);
+const CATCH_UP_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// Most Discord messages one start-time catch-up reads per channel. Bounds an
 /// old anchor — a bridge down for weeks — to a burst the channel can absorb.
@@ -340,12 +350,17 @@ impl Running {
     fn primary(&self) -> &Keys {
         self.client.primary()
     }
-    /// Stop receiving chat. The community's runtime, connections and
-    /// subscriptions go with its last bridge.
+    /// Stop receiving chat, and mirroring what came. The community's runtime,
+    /// connections and subscriptions go with its last bridge.
     fn halt(&self) {
         self.attachment.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.key_watch.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.rejudge.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Gone before it stops: a catch-up that still finds it was turned away by nothing.
+        let router = self.router.write().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(router) = router {
+            router.stop();
+        }
     }
 }
 
@@ -380,6 +395,9 @@ pub struct BridgeManager {
     by_discord_channel: Mutex<HashMap<String, String>>,
     /// Pending start-retry timers by bridge id; cancelled by `stop`.
     start_retries: Mutex<HashMap<String, JoinHandle<()>>>,
+    /// Held by each bridge's start while it runs. Two at once would each mirror what
+    /// the bridge missed, so the other waits, and finds it live.
+    starts: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// Set once boot's `start_all` has run, so a LATE gateway connect knows to
     /// bring deferred bridges up rather than double-start them.
     booted: AtomicBool,
@@ -387,7 +405,9 @@ pub struct BridgeManager {
     /// Bridges with a history copy running in this process.
     history_running: Mutex<std::collections::HashSet<String>>,
     /// Boots in progress, and the catch-ups their starts deferred.
-    catch_ups: Mutex<(usize, Vec<DeferredCatchUp>)>,
+    catch_ups: Mutex<(usize, Vec<Started>)>,
+    /// Held by each catch-up while it runs.
+    catch_up_turns: tokio::sync::Semaphore,
     /// Bots whose profile, inbox list and commands went out this run.
     announced: Mutex<std::collections::HashSet<String>>,
     /// Held while a link takes its pairing's bot and while an unlink lets one
@@ -397,8 +417,21 @@ pub struct BridgeManager {
     admitter: Arc<bridged_role::RoleAdmitter>,
 }
 
-/// A started bridge's catch-up, and when its live routing attached.
-type DeferredCatchUp = (Arc<Running>, u64);
+/// A bridge that has started, and may have missed something.
+struct Started {
+    bridge: Arc<Running>,
+    /// When its live routing attached.
+    live_from_ms: u64,
+    /// From when on its Armada channel is still to be read, if it was read before.
+    unread_from: Option<u64>,
+}
+
+/// Where a bridge may have missed something.
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    Armada,
+    Discord,
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -419,10 +452,12 @@ impl BridgeManager {
             running: Mutex::default(),
             by_discord_channel: Mutex::default(),
             start_retries: Mutex::default(),
+            starts: Mutex::default(),
             booted: AtomicBool::new(false),
             discord_calls: DiscordCalls::default(),
             history_running: Mutex::default(),
             catch_ups: Mutex::default(),
+            catch_up_turns: tokio::sync::Semaphore::new(CATCH_UP_CONCURRENCY),
             announced: Mutex::default(),
             identities: tokio::sync::Mutex::default(),
             admitter: Arc::new(bridged_role::RoleAdmitter::new(me.clone())),
@@ -565,20 +600,47 @@ impl BridgeManager {
         }
     }
 
-    /// Replay what a bridge missed while down, on both sides.
-    async fn catch_up(&self, rb: &Arc<Running>, live_from_ms: u64) {
-        if let Err(error) = self.backfill_missed(rb).await {
-            tracing::warn!(bridge = %rb.id, error = %format!("{error:#}"), "catch-up backfill failed");
-        }
-        if let Err(error) = self.catch_up_discord(rb, live_from_ms).await {
-            tracing::warn!(bridge = %rb.id, error = %format!("{error:#}"), "Discord catch-up failed");
+    /// Replay what a bridge missed while down, on both sides. What can't be read is tried
+    /// again while the bridge runs, and else its next start goes on from the same place.
+    async fn catch_up(&self, started: &Started) {
+        for side in [Side::Armada, Side::Discord] {
+            if let Err(error) = self.catch_up_on(started, side).await {
+                tracing::warn!(bridge = %started.bridge.id, ?side, error = %format!("{error:#}"), "catch-up failed; trying again later");
+                self.retry_catch_up(started, side);
+            }
         }
     }
 
-    /// Run the catch-ups a boot deferred, a few at a time: unbounded, they
-    /// would fill the shared hub's query slots just as they did mid-boot, and
-    /// starve the live folds and retries that share them.
-    fn run_deferred_catch_ups(&self, deferred: Vec<DeferredCatchUp>) {
+    /// A few at a time: unbounded, they would fill the shared hub's query slots, and starve
+    /// the live folds and retried starts that share them.
+    async fn catch_up_on(&self, &Started { ref bridge, live_from_ms, unread_from }: &Started, side: Side) -> anyhow::Result<()> {
+        let _turn = self.catch_up_turns.acquire().await?;
+        match side {
+            Side::Armada => self.backfill_missed(bridge, live_from_ms, unread_from).await,
+            Side::Discord => self.catch_up_discord(bridge, live_from_ms).await,
+        }
+    }
+
+    fn retry_catch_up(&self, &Started { ref bridge, live_from_ms, unread_from }: &Started, side: Side) {
+        let (me, bridge) = (self.me.clone(), Arc::downgrade(bridge));
+        tokio::spawn(async move {
+            for attempt in 0..CATCH_UP_RETRIES {
+                tokio::time::sleep(jittered(CATCH_UP_RETRY_BASE, CATCH_UP_RETRY_MAX, attempt)).await;
+                let (Some(me), Some(bridge)) = (me.upgrade(), bridge.upgrade()) else { return };
+                if bridge.router().is_none() {
+                    return;
+                }
+                let started = Started { bridge, live_from_ms, unread_from };
+                match me.catch_up_on(&started, side).await {
+                    Ok(()) => return,
+                    Err(error) => tracing::warn!(bridge = %started.bridge.id, ?side, attempt, error = %format!("{error:#}"), "catch-up failed again"),
+                }
+            }
+        });
+    }
+
+    /// Run the catch-ups a boot deferred, the busiest bridges' first.
+    fn run_deferred_catch_ups(&self, deferred: Vec<Started>) {
         if deferred.is_empty() {
             return;
         }
@@ -592,12 +654,16 @@ impl BridgeManager {
                 async move {
                     loop {
                         let next = lock(&queue).pop_front();
-                        let Some((rb, live_from_ms)) = next else { break };
-                        // Stopped or restarted since: its own start owns it now.
-                        if !me.is_live(&rb.id) {
+                        let Some(started) = next else { break };
+                        // Stopped since: one started again in its place has its own.
+                        if started.bridge.router().is_none() {
                             continue;
                         }
-                        me.catch_up(&rb, live_from_ms).await;
+                        // In a task of its own, or one that panics would end all the others.
+                        let (me, id) = (me.clone(), started.bridge.id.clone());
+                        if let Err(error) = tokio::spawn(async move { me.catch_up(&started).await }).await {
+                            tracing::error!(bridge = %id, %error, "a catch-up ended early");
+                        }
                     }
                 }
             });
@@ -625,7 +691,11 @@ impl BridgeManager {
                 loop {
                     let next = lock(&queue).pop_front();
                     let Some(row) = next else { break };
-                    self.start_tracked(row, 0).await;
+                    // In a task of its own, or one that panics would end the boot.
+                    let (me, id) = (self.arc(), row.bridge_id.clone());
+                    if let Err(error) = tokio::spawn(async move { me.start_tracked(row, 0).await }).await {
+                        tracing::error!(bridge = %id, %error, "a start ended early");
+                    }
                 }
             }
         });
@@ -666,6 +736,11 @@ impl BridgeManager {
 
     pub fn is_live(&self, bridge_id: &str) -> bool {
         lock(&self.running).contains_key(bridge_id)
+    }
+
+    /// The router of a bridge as it runs now: one paused and resumed has another.
+    fn routing(&self, bridge_id: &str) -> Option<Arc<BridgeRouter>> {
+        lock(&self.running).get(bridge_id)?.router()
     }
 
     /// The live router and link for a Discord channel (history backfill hook).
@@ -797,8 +872,7 @@ impl BridgeManager {
 
     /// Mint per-bridge secrets and move draft -> pending_confirm.
     pub async fn activate(&self, row: &BridgeRow) -> anyhow::Result<()> {
-        let fresh = self.provision(row, "pending_confirm", Some(random_hex(4)), false).await?;
-        self.start(&fresh).await
+        self.activate_group(std::slice::from_ref(row), Some(&random_hex(4))).await
     }
 
     /// Provision every bridge of a group linked together, then start them
@@ -813,20 +887,23 @@ impl BridgeManager {
     /// Every row is provisioned before any starts, so the first request
     /// posted already names the whole group.
     pub async fn activate_group(&self, rows: &[BridgeRow], code: Option<&str>) -> anyhow::Result<()> {
-        let mut provisioned = Vec::with_capacity(rows.len());
-        for row in rows {
-            provisioned.push(match code {
-                Some(code) => self.provision(row, "pending_confirm", Some(code.to_owned()), false).await?,
-                None => self.provision(row, "active", None, false).await?,
-            });
-        }
-        let me = self.arc();
-        tokio::spawn(async move {
-            for row in provisioned {
-                me.start_tracked(row, 0).await;
+        let (me, rows, code) = (self.arc(), rows.to_vec(), code.map(str::to_owned));
+        // In a task of its own: a request ends as its page is reloaded, and would leave some
+        // of them provisioned and none started.
+        let provisioning = tokio::spawn(async move {
+            let status = if code.is_some() { "pending_confirm" } else { "active" };
+            let mut provisioned = Vec::with_capacity(rows.len());
+            for row in &rows {
+                provisioned.push(me.provision(row, status, code.clone(), false).await?);
             }
+            tokio::spawn(async move {
+                for row in provisioned {
+                    me.start_tracked(row, 0).await;
+                }
+            });
+            anyhow::Ok(())
         });
-        Ok(())
+        provisioning.await?
     }
 
     /// Whether `pubkey` holds `bits` (or owns the community) in the community
@@ -864,9 +941,20 @@ impl BridgeManager {
     }
 
     async fn start_inner(&self, row: &BridgeRow) -> anyhow::Result<()> {
+        let start = {
+            let mut starts = lock(&self.starts);
+            starts.retain(|_, start| start.strong_count() > 0);
+            let start = starts.get(&row.bridge_id).and_then(Weak::upgrade).unwrap_or_default();
+            starts.insert(row.bridge_id.clone(), Arc::downgrade(&start));
+            start
+        };
+        let _starting = start.lock().await;
         if self.is_live(&row.bridge_id) {
             return Ok(());
         }
+        // `row` may be minutes old, as a boot reads them all at once. A bridge stopped or
+        // unlinked since doesn't start, and one confirmed since needs no confirm.
+        let Some(row) = &bridge_by_id(&self.pool, &row.bridge_id).await?.filter(|row| runs(&row.status)) else { return Ok(()) };
         // An active bridge mirrors through the shared gateway, so without it
         // there is nothing to attach: defer before folding a whole community.
         if row.status == "active" && self.adapter().is_none() {
@@ -1081,6 +1169,9 @@ impl BridgeManager {
             rejudge: Mutex::new(None),
             started_ms: now_ms(),
         });
+        // Before live chat moves it, or the catch-up would go on from that and pass over
+        // what came in between.
+        let unread_from = stage("reading how far the channel was read", STAGE_DB, self.unread_from(&rb.id, &rb.link.community_id, &channel)).await?;
         self.attach_chat(&rb, &channel);
 
         if status == LiveStatus::Active {
@@ -1093,19 +1184,19 @@ impl BridgeManager {
             // them: a boot took 1090s where the starts alone took 250s
             // (2026-11-11). Live chat is attached already; a catch-up only
             // replays what was missed, and the mapping table dedupes.
-            let deferred = {
+            let started = Started { bridge: rb.clone(), live_from_ms, unread_from };
+            let now = {
                 let mut c = lock(&self.catch_ups);
                 if c.0 > 0 {
-                    c.1.push((rb.clone(), live_from_ms));
-                    true
+                    c.1.push(started);
+                    None
                 } else {
-                    false
+                    Some(started)
                 }
             };
-            if !deferred {
+            if let Some(started) = now {
                 let me = self.arc();
-                let rb2 = rb.clone();
-                tokio::spawn(async move { me.catch_up(&rb2, live_from_ms).await });
+                tokio::spawn(async move { me.catch_up(&started).await });
             }
         } else {
             let content = self.confirm_request(row, &client, &rb.confirm_code).await?;
@@ -1132,8 +1223,40 @@ impl BridgeManager {
                 }
             }
         }
-        lock(&self.running).insert(rb.id.clone(), rb);
+        self.go_live(rb).await
+    }
+
+    /// Have `rb` run, unless its row has changed since it began to start: one stopped is
+    /// taken down again, and one confirmed starts anew.
+    async fn go_live(&self, rb: Arc<Running>) -> anyhow::Result<()> {
+        // In this order, or a `stop` in between would miss it, and it that `stop`.
+        lock(&self.running).insert(rb.id.clone(), rb.clone());
+        let row = bridge_by_id(&self.pool, &rb.id).await;
+        let is = if rb.status() == LiveStatus::Active { "active" } else { "pending_confirm" };
+        if matches!(&row, Ok(Some(row)) if row.status == is) {
+            return Ok(());
+        }
+        self.take_down(&rb.id);
+        if row?.is_some_and(|row| runs(&row.status)) {
+            let (me, id) = (self.arc(), rb.id.clone());
+            tokio::spawn(async move {
+                if me.retry_start(&id, 0).await.is_err() {
+                    me.schedule_start_retry(&id, 0);
+                }
+            });
+        }
         Ok(())
+    }
+
+    /// Stop the bridge if it runs here, and say as who it did.
+    fn take_down(&self, bridge_id: &str) -> Option<Arc<ConcordClient>> {
+        let rb = lock(&self.running).remove(bridge_id)?;
+        rb.halt();
+        let mut by_channel = lock(&self.by_discord_channel);
+        if by_channel.get(&rb.link.discord_channel_id) == Some(&rb.id) {
+            by_channel.remove(&rb.link.discord_channel_id);
+        }
+        Some(rb.client.clone())
     }
 
     /// The request a pending bridge posts in its Armada channel. A bridge
@@ -1177,7 +1300,8 @@ impl BridgeManager {
     async fn community(&self, membership: &Membership) -> anyhow::Result<Arc<Community>> {
         let slot = {
             let mut slots = lock(&self.communities);
-            slots.retain(|_, slot| Arc::strong_count(slot) > 1 || slot.try_lock().map_or(true, |s| s.live.strong_count() > 0));
+            let failed_lately = |s: &CommunitySlot| s.failed.as_ref().is_some_and(|(at, _)| at.elapsed() < COMMUNITY_REOPEN_AFTER);
+            slots.retain(|_, slot| Arc::strong_count(slot) > 1 || slot.try_lock().map_or(true, |s| s.live.strong_count() > 0 || failed_lately(&s)));
             slots.entry(community_key(membership)).or_default().clone()
         };
         let mut slot = slot.lock().await;
@@ -1192,14 +1316,7 @@ impl BridgeManager {
         let opened = async {
             let hub = self.communities_hub.clone();
             let relays = stage("vetting community relays", STAGE_DNS, async { Ok(self.guarded(&hub, &membership.relays).await) }).await?;
-            let store = self.store.clone();
-            let community_id = membership.community_id.clone();
-            let on_cursor: bridge::client::CursorHandler = Arc::new(move |stream_pk: String, at: u64| {
-                let (store, community_id) = (store.clone(), community_id.clone());
-                tokio::spawn(async move {
-                    let _ = store.cursor_set(&community_id, &stream_pk, at).await;
-                });
-            });
+            let on_cursor = self.cursor_handler(&membership.community_id);
             let runtime =
                 stage("folding the control plane", STAGE_RELAY, CommunityRuntime::open(membership.clone(), Arc::new(relays.clone()), Some(on_cursor))).await?;
             let me = self.me.clone();
@@ -1241,6 +1358,17 @@ impl BridgeManager {
         }
     }
 
+    /// Store how far a community's live chat was read.
+    fn cursor_handler(&self, community_id: &str) -> bridge::client::CursorHandler {
+        let (store, community_id) = (self.store.clone(), community_id.to_owned());
+        Arc::new(move |stream_pk: String, at: u64| {
+            let (store, community_id) = (store.clone(), community_id.clone());
+            tokio::spawn(async move {
+                let _ = store.cursor_set(&community_id, &stream_pk, at).await;
+            });
+        })
+    }
+
     /// Deliver the bridge's channel chat to its handler, over its community's
     /// shared subscription (which also follows rekeys).
     fn attach_chat(&self, rb: &Arc<Running>, channel: &ChannelView) {
@@ -1268,35 +1396,68 @@ impl BridgeManager {
         }
     }
 
-    /// Bounded catch-up after downtime: replay wraps newer than the stored
-    /// cursor through the router (the mapping table dedupes). A channel with no
-    /// cursor has never been tailed and starts live-only, deliberately, so a
-    /// fresh bridge does not replay stored history into Discord.
-    async fn backfill_missed(&self, rb: &Arc<Running>) -> anyhow::Result<()> {
-        let channel = rb.channel();
-        let stream_pks: Vec<String> = channel.streams.iter().map(|s| s.key.pk_hex()).collect();
-        let Some(cursor) = self.store.cursor_get(&rb.link.community_id, &stream_pks).await? else { return Ok(()) };
+    /// From when on `channel` is still to be read for the bridge `bridge_id`, if it was
+    /// read before: never from before the bridge first went live, since another may have
+    /// read it until then.
+    async fn unread_from(&self, bridge_id: &str, community_id: &str, channel: &ChannelView) -> anyhow::Result<Option<u64>> {
+        let Some(cursor) = self.store.cursor_get(community_id, channel).await? else { return Ok(None) };
         // A small overlap absorbs relay clock skew; dedupe eats the rest.
-        let (chats, newest) = rb.client.backfill_channel(&channel, cursor.saturating_sub(60), 500).await?;
+        let sql = "SELECT greatest($2::bigint, floor(extract(epoch FROM announced_at))::bigint) FROM bridges
+                   WHERE bridge_id = ($1::text)::uuid AND announced_at IS NOT NULL";
+        let row = self.pool.get().await?.query_opt(sql, &[&bridge_id, &(cursor.saturating_sub(60) as i64)]).await?;
+        Ok(row.map(|row| row.get::<_, i64>(0) as u64))
+    }
+
+    /// Bounded catch-up after downtime: replay the wraps from `unread_from` on
+    /// through the router (the mapping table dedupes). A channel never read
+    /// before starts live-only, deliberately, so a fresh bridge does not replay
+    /// stored history into Discord. Its next start goes on from this one,
+    /// whether or not anything is said until then. Live chat moves the cursor
+    /// only from then on.
+    async fn backfill_missed(&self, rb: &Arc<Running>, live_from_ms: u64, unread_from: Option<u64>) -> anyhow::Result<()> {
+        let channel = rb.channel();
+        let (chats, read_to) = match unread_from {
+            Some(since) => rb.client.backfill_channel(&channel, since, 500).await?,
+            None => (vec![], Some(live_from_ms / 1000)),
+        };
+        let Some(router) = rb.router() else { return Ok(()) };
+        let chats = router.without_deleted(chats, &rb.link);
         let mut mirrored = 0;
         for chat in chats {
-            let Some(router) = rb.router() else { break };
-            match router.on_concord_chat(&chat, &rb.link).await {
-                Ok(ids) if !ids.is_empty() => mirrored += 1,
-                Ok(_) => {}
-                Err(error) if is_missing_permissions(&error) => self.alert_missing_webhook_permission(rb).await,
-                Err(error) => tracing::warn!(bridge = %rb.id, rumor = %chat.rumor_id(), error = %format!("{error:#}"), "backfill mirror failed"),
+            if bridge::router::waits(&chat) {
+                // Its time may be an hour off, and other bridges wait for this one's end.
+                let (me, rb) = (self.arc(), rb.clone());
+                tokio::spawn(async move { me.mirror_missed(&rb, &chat).await });
+            } else if self.mirror_missed(rb, &chat).await {
+                mirrored += 1;
             }
         }
-        if let Some(newest) = newest {
-            for pk in &stream_pks {
-                let _ = self.store.cursor_set(&rb.link.community_id, pk, newest).await;
-            }
+        // Stopped meanwhile, so not all of them went out: its next start goes on from where
+        // this one did.
+        if rb.router().is_none() {
+            return Ok(());
+        }
+        if let Some(at) = read_to {
+            self.store.cursor_set(&rb.link.community_id, &channel.current().key.pk_hex(), at).await?;
+        }
+        if let Some(attachment) = &*lock(&rb.attachment) {
+            attachment.caught_up();
         }
         if mirrored > 0 {
             tracing::info!(bridge = %rb.id, mirrored, "backfilled missed messages");
         }
         Ok(())
+    }
+
+    /// Mirror one Armada post a bridge missed; true when it went out.
+    async fn mirror_missed(&self, rb: &Arc<Running>, chat: &OpenedChat) -> bool {
+        let Some(router) = rb.router() else { return false };
+        match router.on_concord_chat(chat, &rb.link).await {
+            Ok(ids) => return !ids.is_empty(),
+            Err(error) if is_missing_permissions(&error) => self.alert_missing_webhook_permission(rb).await,
+            Err(error) => tracing::warn!(bridge = %rb.id, rumor = %chat.rumor_id(), error = %format!("{error:#}"), "backfill mirror failed"),
+        }
+        false
     }
 
     /// Discord-side catch-up after downtime: replay what the Discord channel
@@ -1305,8 +1466,9 @@ impl BridgeManager {
     /// The gateway only delivers what happens while connected, so every restart
     /// dropped whatever Discord said meanwhile — seven hours of it on
     /// 2026-09-23. A channel with nothing mirrored yet has no anchor and is left
-    /// alone: history is the importer's job, not a restart's. Stops at
-    /// `live_from_ms`, when routing attached, or it would race the live path.
+    /// alone: history is the importer's job, not a restart's. Its next start goes
+    /// on from this one. Stops at `live_from_ms`, when routing attached, or it
+    /// would race the live path.
     async fn catch_up_discord(&self, rb: &Arc<Running>, live_from_ms: u64) -> anyhow::Result<()> {
         if self.env.discord_bot_token.is_empty() || rb.router().is_none() {
             return Ok(());
@@ -1341,33 +1503,10 @@ impl BridgeManager {
         if copying.is_some() {
             return Ok(());
         }
-        // The anchor is the largest snowflake mirrored, never the newest row:
-        // created_at is when WE wrote a row, and a history import writes old
-        // messages now. The snowflake is Discord's own clock.
-        //
-        // Or the newest message a previous catch-up read, if later. Messages
-        // it read and skipped (bots, commands, failures) leave no row, so a
-        // channel whose newest traffic is never mirrored kept its anchor where
-        // it was and re-read the same 500 messages on every boot (two bridges,
-        // every boot of 2026-10-15/16). An operator's DISCORD_CATCHUP_SINCE
-        // asks to replay from an older point on purpose, so it ignores this.
-        let before_ms = self.env.catch_up_since_ms.unwrap_or(now_ms() as i64);
-        let honour_mark = self.env.catch_up_since_ms.is_none();
-        let anchor: Option<String> = db
-            .query_one(
-                "SELECT greatest(
-                   (SELECT max(discord_message_id::numeric) FROM messages
-                    WHERE tenant_id = 'default' AND discord_channel_id = $1 AND community_id = $2
-                      AND created_at < to_timestamp($3::bigint / 1000.0)),
-                   (SELECT (options->>'discordCaughtUpTo')::numeric FROM bridges
-                    WHERE $4 AND bridge_id = ($5::text)::uuid AND options->>'discordCaughtUpTo' ~ '^[0-9]+$')
-                 )::text AS anchor",
-                &[&rb.link.discord_channel_id, &rb.link.community_id, &before_ms, &honour_mark, &rb.id],
-            )
-            .await?
-            .get(0);
         drop(db);
-        let Some(anchor) = anchor else { return Ok(()) };
+        let Some(anchor) = self.discord_anchor(&rb.id, &rb.link, live_from_ms).await? else {
+            return self.caught_up_to(&rb.id, &snowflake_at(live_from_ms)).await;
+        };
         let adapter = self.adapter();
         // The bot was removed from the server: REST can only answer 403.
         if adapter.as_ref().and_then(|a| a.in_guild(&rb.link.discord_guild_id)) == Some(false) {
@@ -1380,24 +1519,70 @@ impl BridgeManager {
         }
         self.discord_calls.catch_ups_fetched.fetch_add(1, Ordering::Relaxed);
         let io = CatchUp { manager: self, rb };
-        let result = replay_discord_since(&anchor, live_from_ms as i64, DISCORD_CATCHUP_MAX, &io).await;
+        let result = replay_discord_since(&anchor, live_from_ms as i64, DISCORD_CATCHUP_MAX, &io).await?;
         if result.mirrored > 0 {
             tracing::info!(bridge = %rb.id, mirrored = result.mirrored, "caught up missed Discord messages");
         }
         if result.capped {
             tracing::warn!(bridge = %rb.id, "Discord catch-up stopped at {DISCORD_CATCHUP_MAX} messages");
         }
-        if let Some(read_to) = result.read_to.filter(|_| honour_mark) {
-            self.pool
-                .get()
-                .await?
-                .execute(
-                    "UPDATE bridges SET options = options || jsonb_build_object('discordCaughtUpTo', $2::text) WHERE bridge_id = ($1::text)::uuid",
-                    &[&rb.id, &read_to],
-                )
-                .await?;
+        // One stopped meanwhile mirrored none of the last it read.
+        if let Some(read_to) = result.read_to.filter(|_| self.env.catch_up_since_ms.is_none() && rb.router().is_some()) {
+            self.caught_up_to(&rb.id, &read_to).await?;
         }
         Ok(())
+    }
+
+    /// Store that a bridge has read its Discord channel up to the message `read_to`.
+    async fn caught_up_to(&self, bridge_id: &str, read_to: &str) -> anyhow::Result<()> {
+        let sql = "UPDATE bridges SET options = options || jsonb_build_object('discordCaughtUpTo', $2::text) WHERE bridge_id = ($1::text)::uuid";
+        self.pool.get().await?.execute(sql, &[&bridge_id, &read_to]).await?;
+        Ok(())
+    }
+}
+
+/// The id of a Discord message sent at `ms`, or rather the least one of them all.
+fn snowflake_at(ms: u64) -> String {
+    const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+    (ms.saturating_sub(DISCORD_EPOCH_MS) << 22).to_string()
+}
+
+impl BridgeManager {
+    /// The newest message of its Discord channel that the bridge `bridge_id` had dealt with
+    /// before it was live at `live_from_ms`, if any.
+    ///
+    /// It is the largest snowflake mirrored, never the newest row: created_at is when WE
+    /// wrote a row, and a history import writes old messages now. The snowflake is Discord's
+    /// own clock. A row from after that start is of a live message, or of one a catch-up
+    /// posted, and what the bridge missed is older; one from before the bridge first went
+    /// live is another's.
+    ///
+    /// Or the newest message a previous catch-up read, if later. Messages it read and
+    /// skipped (bots, commands, failures) leave no row, so a channel whose newest traffic is
+    /// never mirrored kept its anchor where it was and re-read the same 500 messages on
+    /// every boot (two bridges, every boot of 2026-10-15/16). An operator's
+    /// DISCORD_CATCHUP_SINCE asks to replay from an older point on purpose, so it ignores
+    /// this.
+    async fn discord_anchor(&self, bridge_id: &str, link: &ChannelLink, live_from_ms: u64) -> anyhow::Result<Option<String>> {
+        let before_ms = self.env.catch_up_since_ms.unwrap_or(live_from_ms as i64);
+        let honour_mark = self.env.catch_up_since_ms.is_none();
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT greatest(
+                   (SELECT max(discord_message_id::numeric) FROM messages
+                    WHERE tenant_id = 'default' AND discord_channel_id = $1 AND community_id = $2
+                      AND created_at < to_timestamp($3::bigint / 1000.0)
+                      AND created_at >= (SELECT announced_at FROM bridges WHERE bridge_id = ($5::text)::uuid)),
+                   (SELECT (options->>'discordCaughtUpTo')::numeric FROM bridges
+                    WHERE $4 AND bridge_id = ($5::text)::uuid AND options->>'discordCaughtUpTo' ~ '^[0-9]+$')
+                 )::text AS anchor",
+                &[&link.discord_channel_id, &link.community_id, &before_ms, &honour_mark, &bridge_id],
+            )
+            .await?;
+        Ok(row.get(0))
     }
 }
 
@@ -1408,9 +1593,9 @@ struct CatchUp<'a> {
 
 #[async_trait]
 impl CatchUpIo for CatchUp<'_> {
-    async fn fetch_after(&self, after_id: &str) -> Option<Vec<RestMessage>> {
+    async fn fetch_after(&self, after_id: &str) -> anyhow::Result<Option<Vec<RestMessage>>> {
         let m = self.manager;
-        m.rest.bot_channel_messages_after(&m.env.discord_bot_token, &self.rb.link.discord_channel_id, after_id, 100).await.ok().flatten()
+        m.rest.bot_channel_messages_after(&m.env.discord_bot_token, &self.rb.link.discord_channel_id, after_id, 100).await
     }
 
     async fn already_mirrored(&self, message_id: &str) -> bool {
@@ -1475,16 +1660,32 @@ impl BridgeManager {
                     continue;
                 };
                 *lock(&target.status) = LiveStatus::Active;
-                let master = unseal(&self.env.seal_key_hex, row.master_secret_sealed.as_deref().context("no master secret")?)?;
-                if let Err(error) = self.attach_routing(&target, &master, &row.options) {
+                let attached = row.master_secret_sealed.as_deref().context("no master secret").and_then(|sealed| {
+                    let master = unseal(&self.env.seal_key_hex, sealed)?;
+                    self.attach_routing(&target, &master, &row.options)
+                });
+                if let Err(error) = attached {
                     if error.is::<GatewayUnavailable>() {
                         // Confirmed while the gateway was down. The row stays
-                        // active and routing attaches on reconnect. Don't sever,
-                        // and don't claim it's live.
-                        tracing::warn!(bridge = %target.id, "confirmed while Discord gateway down; will attach on reconnect");
+                        // active, and the reconnect starts every such bridge that
+                        // isn't running. Don't sever, and don't claim it's live.
+                        tracing::warn!(bridge = %target.id, "confirmed while Discord gateway down; starting again once it is back");
+                        self.take_down(&target.id);
+                        self.schedule_start_retry(&target.id, 0);
                         continue;
                     }
-                    return Err(error);
+                    // The others of its group were confirmed too.
+                    tracing::error!(bridge = %target.id, error = %format!("{error:#}"), "couldn't go live once confirmed");
+                    continue;
+                }
+                // There is nothing to catch up on, but its next start goes on from here.
+                let live_from_ms = now_ms();
+                let caught_up = async {
+                    self.caught_up_to(&target.id, &snowflake_at(live_from_ms)).await?;
+                    self.backfill_missed(&target, live_from_ms, None).await
+                };
+                if let Err(error) = caught_up.await {
+                    tracing::warn!(bridge = %target.id, error = %format!("{error:#}"), "couldn't store where the channel was confirmed");
                 }
                 let _ = target
                     .client
@@ -1611,15 +1812,7 @@ impl BridgeManager {
         self.cancel_start_retry(bridge_id);
         // Read before the keys are cleared below: its bot may have to leave.
         let unlinked = if status == "unlinked" { bridge_by_id(&self.pool, bridge_id).await? } else { None };
-        let stopped = lock(&self.running).remove(bridge_id);
-        let client = stopped.as_ref().map(|rb| rb.client.clone());
-        if let Some(rb) = stopped {
-            rb.halt();
-            let mut by_channel = lock(&self.by_discord_channel);
-            if by_channel.get(&rb.link.discord_channel_id) == Some(&rb.id) {
-                by_channel.remove(&rb.link.discord_channel_id);
-            }
-        }
+        let client = self.take_down(bridge_id);
         let db = self.pool.get().await?;
         if status == "unlinked" {
             db.execute(
@@ -1631,13 +1824,16 @@ impl BridgeManager {
             .await?;
         } else {
             db.execute(
+                // One unlinked while it failed to start stays so.
                 "UPDATE bridges SET status = $2, status_detail = $3, options = options - 'pausedFor' - 'resumeTo', updated_at = now()
-                 WHERE bridge_id = ($1::text)::uuid",
+                 WHERE bridge_id = ($1::text)::uuid AND status <> 'unlinked'",
                 &[&bridge_id, &status, &detail],
             )
             .await?;
         }
         drop(db);
+        // One that was starting may have gone live before its row said not to.
+        let client = self.take_down(bridge_id).or(client);
         if let Some(row) = unlinked
             && let Some(keys) = self.release_identity(&row).await?
         {
@@ -1719,6 +1915,8 @@ impl BridgeManager {
                 return;
             }
             match self.start(&row).await {
+                // Stopped while it started, or to start anew.
+                Ok(()) if !self.is_live(&row.bridge_id) => {}
                 Ok(()) => {
                     // Started: failing to clear the marker is not a failed start.
                     if let Err(error) = self.clear_start_failure(&row).await {
@@ -1760,8 +1958,6 @@ impl BridgeManager {
         })
     }
 
-    /// Pause a bridge a moderator kicked, marked as such so its operator's
-    /// resume has it join again, as it was (pending or active).
     /// Keep the community keys `row` started with, sealed, when they changed: what a
     /// later start falls back on (see `start_inner`). Best-effort, like the start marker.
     async fn keep_membership(&self, row: &BridgeRow, membership: &Membership) {
@@ -1789,6 +1985,8 @@ impl BridgeManager {
         serde_json::from_str(&json).ok()
     }
 
+    /// Pause a bridge a moderator kicked, marked as such so its operator's
+    /// resume has it join again, as it was (pending or active).
     pub async fn pause_kicked(&self, bridge_id: &str) -> anyhow::Result<()> {
         let live = lock(&self.running).get(bridge_id).map(|rb| rb.status());
         let was = match live {
@@ -1901,13 +2099,15 @@ impl BridgeManager {
         let db = self.pool.get().await?;
         // A marker that is not a timestamp counts as none, and is replaced.
         let streak = db
-            .query_one(
+            .query_opt(
                 "SELECT CASE WHEN options->>'startFailedAt' ~ '^\\d{4}-\\d{2}-\\d{2}T'
                         THEN (options->>'startFailedAt')::timestamptz <= now() - $2::text::interval END AS expired
-                 FROM bridges WHERE bridge_id = ($1::text)::uuid",
+                 FROM bridges WHERE bridge_id = ($1::text)::uuid AND status IN ('active', 'pending_confirm')",
                 &[&row.bridge_id, &START_FAILURE_SEVER_AFTER],
             )
             .await?;
+        // Stopped or unlinked while it was failing.
+        let Some(streak) = streak else { return Ok(()) };
         match streak.get::<_, Option<bool>>("expired") {
             Some(true) => return self.mark_severed(&row.bridge_id, detail).await,
             Some(false) => {
@@ -1956,7 +2156,7 @@ impl BridgeManager {
         // Re-read the row: an operator may have paused or unlinked the bridge
         // while the retry was pending, and that decision wins.
         let Some(row) = bridge_by_id(&self.pool, bridge_id).await? else { return Ok(()) };
-        if row.status == "active" || row.status == "pending_confirm" {
+        if runs(&row.status) {
             self.start_tracked(row, attempt).await;
         }
         Ok(())
@@ -2280,6 +2480,35 @@ mod tests {
         db.execute("DELETE FROM guild_community_secrets WHERE community_id = $1", &[&community]).await.unwrap();
     }
 
+    /// As its request does when the page is reloaded.
+    #[tokio::test]
+    async fn channels_whose_link_is_given_up_on_halfway_are_linked_all_the_same() {
+        let Some(pool) = test_pool().await else { return };
+        let mgr = BridgeManager::new(pool.clone(), env());
+        let guild = format!("5{}", std::process::id());
+        let community = format!("test-given-up-{guild}");
+        let mut rows = Vec::new();
+        for n in 1..=3 {
+            rows.push(link(&pool, &guild, &format!("{guild}{n}"), &community).await);
+        }
+        assert!(tokio::time::timeout(Duration::ZERO, mgr.activate_group(&rows, Some("c0de"))).await.is_err());
+        let db = pool.get().await.unwrap();
+        let linked = async || -> i64 {
+            // Not by its status, which a start that fails changes at once.
+            let sql = "SELECT count(*) FROM bridges WHERE discord_guild_id = $1 AND status <> 'draft' AND confirm_code = 'c0de'";
+            db.query_one(sql, &[&guild]).await.unwrap().get(0)
+        };
+        let all = async {
+            while linked().await < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), all).await.expect("all three are linked");
+
+        db.execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
+        db.execute("DELETE FROM guild_community_secrets WHERE community_id = $1", &[&community]).await.unwrap();
+    }
+
     #[tokio::test]
     async fn resuming_a_kicked_bridge_resumes_every_bridge_its_bot_was_kicked_from() {
         let Some(pool) = test_pool().await else { return };
@@ -2341,6 +2570,347 @@ mod tests {
         assert_eq!(mgr.kept_membership(&bridge_by_id(&pool, &id).await.unwrap().unwrap()), Some(rotated));
 
         pool.get().await.unwrap().execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
+    }
+
+    /// A Discord that keeps the text of what is posted there.
+    #[derive(Default)]
+    struct Posted(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl bridge::router::WebhookSender for Posted {
+        async fn send(&self, _: &ChannelLink, message: WebhookMessage) -> anyhow::Result<String> {
+            let mut posted = lock(&self.0);
+            posted.push(message.content);
+            Ok(posted.len().to_string())
+        }
+        async fn delete(&self, _: &ChannelLink, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn edit(&self, _: &ChannelLink, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn react(&self, _: &ChannelLink, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn unreact(&self, _: &ChannelLink, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_typing(&self, _: &ChannelLink) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An active bridge as a start leaves it, in a community of its own with one channel,
+    /// which posts to `discord`.
+    async fn running(mgr: &BridgeManager, id: &str, discord: Arc<Posted>) -> Arc<Running> {
+        running_on(mgr, id, discord, bridge::relays::MemoryRelay::new()).await
+    }
+
+    async fn running_on(mgr: &BridgeManager, id: &str, discord: Arc<Posted>, relay: bridge::relays::MemoryRelay) -> Arc<Running> {
+        use bridge::relays::RelayLike;
+        use concord::control::{build_channel_edition, build_metadata_edition, seal_edition};
+        use concord::edition::EditionMeta;
+        let owner = Keys::generate();
+        let owner_pk = owner.public_key().to_hex();
+        let membership = Membership::mint("Test", &owner_pk, vec![], 0);
+        let first = EditionMeta::first(&owner_pk, None);
+        let channel_id = concord::random32();
+        let editions =
+            [build_metadata_edition(&membership.id(), &json!({ "name": "Test" }), &first), build_channel_edition(&channel_id, &json!({ "name": "general", "private": false }), &first)];
+        for edition in editions {
+            relay.inject(seal_edition(&edition.unwrap(), &membership.control_write_stream().unwrap(), &owner).unwrap());
+        }
+        let on_cursor = mgr.cursor_handler(&membership.community_id);
+        let runtime = CommunityRuntime::open(membership.clone(), Arc::new(relay.clone()), Some(on_cursor)).await.unwrap();
+        let client = runtime.client_for(membership.clone(), Keys::generate());
+        let channel = client.channel(&hex::encode(channel_id)).unwrap();
+        let link = ChannelLink {
+            discord_guild_id: "1".into(),
+            discord_channel_id: "2".into(),
+            community_id: membership.community_id.clone(),
+            concord_channel_id_hex: channel.id_hex.clone(),
+            enabled: true,
+        };
+        let router = BridgeRouter::new(
+            client.clone(),
+            PuppetCache::new(SEAL_KEY),
+            Arc::new(bridge::store::MemoryMappingStore::default()),
+            discord,
+            Arc::new(Kind0ProfileResolver::new(Arc::new(relay) as Arc<dyn RelayLike>)),
+            SelfIds { application_id: String::new(), webhook_ids: Default::default() },
+            RouterOptions::default(),
+        );
+        Arc::new(Running {
+            id: id.into(),
+            client,
+            community: Arc::new(Community { runtime, relays: mgr.bootstrap.relays(vec![]) }),
+            link,
+            confirm_code: String::new(),
+            channel: Mutex::new(channel),
+            status: Mutex::new(LiveStatus::Active),
+            router: RwLock::new(Some(Arc::new(router))),
+            attachment: Mutex::default(),
+            key_watch: Mutex::default(),
+            rejudge: Mutex::default(),
+            started_ms: now_ms(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_bridge_runs_only_as_its_row_says_when_its_start_ends() {
+        let Some(pool) = test_pool().await else { return };
+        let mgr = BridgeManager::new(pool.clone(), env());
+        let guild = format!("1{}", std::process::id());
+        let id = insert_bridge(&pool, &guild, &format!("{guild}1"), "active").await;
+        let read = async || bridge_by_id(&pool, &id).await.unwrap().unwrap();
+        let set = async |status: &str| {
+            pool.get().await.unwrap().execute("UPDATE bridges SET status = $2, status_detail = 'why' WHERE bridge_id = ($1::text)::uuid", &[&id, &status]).await.unwrap();
+        };
+        let boot = read().await;
+        let rb = running(&mgr, &id, Arc::default()).await;
+
+        // Nothing changed since: it runs, and a stop ends that.
+        mgr.go_live(rb).await.unwrap();
+        assert!(mgr.is_live(&id));
+        mgr.stop(&id, "paused", None).await.unwrap();
+        assert!(!mgr.is_live(&id));
+
+        // Paused while it started: taken down, not left to mirror until the next restart.
+        let rb = running(&mgr, &id, Arc::default()).await;
+        mgr.go_live(rb.clone()).await.unwrap();
+        assert!(!mgr.is_live(&id) && rb.router().is_none());
+        // Confirmed while it started: that start is of no use either.
+        set("active").await;
+        *lock(&rb.status) = LiveStatus::PendingConfirm;
+        mgr.go_live(rb).await.unwrap();
+        assert!(!mgr.is_live(&id));
+
+        // Paused as it goes live, before its row says so.
+        let rb = running(&mgr, &id, Arc::default()).await;
+        let other = test_pool().await.unwrap();
+        let mut held = other.get().await.unwrap();
+        let row = held.transaction().await.unwrap();
+        row.execute("SELECT 1 FROM bridges WHERE bridge_id = ($1::text)::uuid FOR UPDATE", &[&id]).await.unwrap();
+        let stopping = tokio::spawn({
+            let (mgr, id) = (mgr.arc(), id.clone());
+            async move { mgr.stop(&id, "paused", None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        mgr.go_live(rb).await.unwrap();
+        assert!(mgr.is_live(&id));
+        row.commit().await.unwrap();
+        stopping.await.unwrap().unwrap();
+        assert!(!mgr.is_live(&id));
+        set("active").await;
+
+        // Its turn at a boot may come long after its row was read. Without a gateway, one
+        // that is to run says so.
+        assert!(mgr.start(&boot).await.unwrap_err().is::<GatewayUnavailable>());
+        set("unlinked").await;
+        mgr.start(&boot).await.unwrap();
+        // Nor does what went wrong with a start concern one that isn't to run.
+        mgr.handle_start_failure(&boot, "no relay answered", 0).await.unwrap();
+        mgr.stop(&id, "severed", Some("the invite is gone")).await.unwrap();
+        let row = read().await;
+        assert_eq!((row.status.as_str(), row.status_detail.as_deref()), ("unlinked", Some("why")));
+        assert!(!lock(&mgr.start_retries).contains_key(&id));
+
+        pool.get().await.unwrap().execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_start_of_a_bridge_waits_for_the_first() {
+        let Some(pool) = test_pool().await else { return };
+        let mgr = BridgeManager::new(pool.clone(), env());
+        let guild = format!("2{}", std::process::id());
+        let id = insert_bridge(&pool, &guild, &format!("{guild}1"), "active").await;
+        let row = bridge_by_id(&pool, &id).await.unwrap().unwrap();
+
+        let first = Arc::new(tokio::sync::Mutex::new(()));
+        lock(&mgr.starts).insert(id.clone(), Arc::downgrade(&first));
+        let held = first.lock().await;
+        let mut second = mgr.start(&row);
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut second).await.is_err());
+        let rb = running(&mgr, &id, Arc::default()).await;
+        lock(&mgr.running).insert(id.clone(), rb.clone());
+        drop(held);
+        second.await.unwrap();
+        assert!(Arc::ptr_eq(&lock(&mgr.running)[&id], &rb));
+
+        pool.get().await.unwrap().execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_start_catches_up_from_how_far_the_channel_was_read() {
+        let Some(pool) = test_pool().await else { return };
+        let mgr = BridgeManager::new(pool.clone(), env());
+
+        let discord = Arc::new(Posted::default());
+        let relay = bridge::relays::MemoryRelay::new();
+        let rb = running_on(&mgr, "test", discord.clone(), relay.clone()).await;
+        let (client, membership, mut channel) = (rb.client.clone(), rb.client.community(), rb.channel());
+        let cursor = async |channel: &ChannelView| mgr.store.cursor_get(&membership.community_id, channel).await.unwrap();
+        let said = || lock(&discord.0).clone();
+        client.send_chat(&channel, SendChat::message(&Keys::generate(), "while it was down")).await.unwrap();
+        let alice = Keys::generate();
+        let (gone, _) = client.send_chat(&channel, SendChat::message(&alice, "taken back")).await.unwrap();
+        let of_it = SendChat { kind: concord::kinds::DELETE, tags: vec![vec!["e".into(), gone.id]], ..SendChat::message(&alice, "") };
+        client.send_chat(&channel, of_it).await.unwrap();
+
+        // Its first start has nowhere to go on from, but the next one does.
+        assert_eq!(cursor(&channel).await, None);
+        let started = now_ms() - 5_000;
+        mgr.backfill_missed(&rb, started, None).await.unwrap();
+        assert_eq!((cursor(&channel).await, said().len()), (Some(started / 1000), 0));
+        // That no relay answers isn't that nothing was missed.
+        relay.cut_short(1);
+        mgr.backfill_missed(&rb, now_ms(), cursor(&channel).await).await.unwrap_err();
+        assert_eq!(cursor(&channel).await, Some(started / 1000));
+        mgr.backfill_missed(&rb, now_ms(), cursor(&channel).await).await.unwrap();
+        assert_eq!(said(), ["while it was down"]);
+        let read_to = cursor(&channel).await.unwrap();
+        assert!(read_to > started / 1000);
+
+        // One dated ahead goes out in its time, but nothing waits for that.
+        let early = Keys::generate();
+        let ahead = SendChat { ms: Some(now_ms() + 60_000), ..SendChat::message(&early, "ahead") };
+        client.send_chat(&channel, ahead).await.unwrap();
+        client.send_chat(&channel, SendChat::message(&Keys::generate(), "after it")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), mgr.backfill_missed(&rb, now_ms(), Some(read_to))).await.expect("waits for no one").unwrap();
+        assert_eq!(said(), ["while it was down", "after it"]);
+
+        // Posts to a restricted channel come at its writers' own addresses. One of them may
+        // be dated ahead.
+        let writer = Keys::generate().public_key();
+        let elsewhere = channel.clone();
+        channel.writers.push(concord::community::WriterStream { epoch: 0, pk: writer });
+        mgr.store.cursor_set(&membership.community_id, &writer.to_hex(), read_to + 3_600).await.unwrap();
+        let read_to = cursor(&elsewhere).await.unwrap();
+        assert!((read_to..=now_ms() / 1000).contains(&cursor(&channel).await.unwrap()));
+
+        // One stopped meanwhile posts nothing more, and leaves it to its next start.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        client.send_chat(&elsewhere, SendChat::message(&Keys::generate(), "as it stopped")).await.unwrap();
+        let router = rb.router().unwrap();
+        rb.halt();
+        mgr.backfill_missed(&rb, now_ms(), Some(read_to)).await.unwrap();
+        let (missed, _) = client.backfill_channel(&elsewhere, read_to, 500).await.unwrap();
+        let unsaid = missed.iter().find(|chat| chat.content() == "as it stopped").unwrap();
+        assert!(router.on_concord_chat(unsaid, &rb.link).await.unwrap().is_empty(), "nor does what waited its turn");
+        assert_eq!((said().len(), cursor(&elsewhere).await), (2, Some(read_to)));
+
+        pool.get().await.unwrap().execute("DELETE FROM cursors WHERE community_id = $1", &[&membership.community_id]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_chat_moves_the_cursor_only_once_the_bridge_has_caught_up() {
+        let Some(pool) = test_pool().await else { return };
+        let mgr = BridgeManager::new(pool.clone(), env());
+        let discord = Arc::new(Posted::default());
+        let rb = running(&mgr, "test", discord.clone()).await;
+        let (channel, community_id) = (rb.channel(), rb.link.community_id.clone());
+        let cursor = async || mgr.store.cursor_get(&community_id, &channel).await.unwrap();
+        let said = async |text: &str| {
+            rb.client.send_chat(&channel, SendChat::message(&Keys::generate(), text)).await.unwrap();
+            while lock(&discord.0).last().is_none_or(|last| last != text) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        mgr.attach_chat(&rb, &channel);
+        said("before").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(cursor().await, None);
+
+        let live_from_ms = now_ms() - 30_000;
+        mgr.backfill_missed(&rb, live_from_ms, None).await.unwrap();
+        assert_eq!(cursor().await, Some(live_from_ms / 1000));
+        said("after").await;
+        let moved = async {
+            while cursor().await == Some(live_from_ms / 1000) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), moved).await.expect("its cursor moves");
+
+        pool.get().await.unwrap().execute("DELETE FROM cursors WHERE community_id = $1", &[&community_id]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_catch_up_goes_on_from_before_the_start_and_from_after_the_link() {
+        let Some(pool) = test_pool().await else { return };
+        let mgr = BridgeManager::new(pool.clone(), env());
+        let guild = format!("7{}", std::process::id());
+        let community_id = format!("test-anchor-{guild}");
+        let id = insert_bridge(&pool, &guild, &format!("{guild}1"), "active").await;
+        let link = ChannelLink {
+            discord_guild_id: guild.clone(),
+            discord_channel_id: format!("{guild}1"),
+            community_id: community_id.clone(),
+            concord_channel_id_hex: "aa".repeat(32),
+            enabled: true,
+        };
+        let db = pool.get().await.unwrap();
+        let mirrored = async |message: u32, minutes_ago: i32| {
+            db.execute(
+                "INSERT INTO messages (discord_message_id, discord_channel_id, concord_rumor_id, concord_channel_id, community_id, origin, author_ref, created_at)
+                 VALUES ($1, $2, $1, $3, $4, 'discord', '1', now() - make_interval(mins => $5))",
+                &[&format!("{guild}{message}"), &link.discord_channel_id, &link.concord_channel_id_hex, &community_id, &minutes_ago],
+            )
+            .await
+            .unwrap();
+        };
+        // The bridge started ten minutes ago.
+        let live_from = now_ms() - 10 * 60_000;
+        let anchor = async || mgr.discord_anchor(&id, &link, live_from).await.unwrap().and_then(|at| Some(at.strip_prefix(&guild)?.to_owned()));
+
+        // One that was never live has missed nothing, nor is it owed what another mirrored
+        // before it, as when the channel is linked again.
+        mirrored(100, 180).await;
+        assert_eq!(anchor().await, None);
+        db.execute("UPDATE bridges SET announced_at = now() - interval '2 hours' WHERE bridge_id = ($1::text)::uuid", &[&id]).await.unwrap();
+        assert_eq!(anchor().await, None);
+        // What came since the start is live, and newer than all that was missed.
+        mirrored(200, 60).await;
+        mirrored(400, 5).await;
+        assert_eq!(anchor().await.as_deref(), Some("200"));
+        // One before it had read further than it mirrored.
+        db.execute("UPDATE bridges SET options = jsonb_build_object('discordCaughtUpTo', $2::text) WHERE bridge_id = ($1::text)::uuid", &[&id, &format!("{guild}300")])
+            .await
+            .unwrap();
+        assert_eq!(anchor().await.as_deref(), Some("300"));
+
+        // The same on the Armada side.
+        let key = concord::derive::GroupKey::from_secret(Keys::generate().secret_key().clone());
+        let channel = ChannelView {
+            id_hex: link.concord_channel_id_hex.clone(),
+            name: "general".into(),
+            private: false,
+            forum: false,
+            category: None,
+            position: None,
+            rank: None,
+            category_id: None,
+            view: None,
+            streams: vec![concord::community::ChannelStream { epoch: 0, key, retired_at: None }],
+            views: vec![],
+            writers: vec![],
+            public_until: None,
+        };
+        let went_live: i64 = db.query_one("SELECT floor(extract(epoch FROM announced_at))::bigint FROM bridges WHERE bridge_id = ($1::text)::uuid", &[&id]).await.unwrap().get(0);
+        let read_to = async |at: u64| mgr.store.cursor_set(&community_id, &channel.current().key.pk_hex(), at).await.unwrap();
+        let unread_from = async || mgr.unread_from(&id, &community_id, &channel).await.unwrap();
+        assert_eq!(unread_from().await, None, "never read");
+        read_to(went_live as u64 - 3_600).await;
+        assert_eq!(unread_from().await, Some(went_live as u64));
+        read_to(went_live as u64 + 3_600).await;
+        assert_eq!(unread_from().await, Some(went_live as u64 + 3_600 - 60), "a little is read again");
+        db.execute("UPDATE bridges SET announced_at = NULL WHERE bridge_id = ($1::text)::uuid", &[&id]).await.unwrap();
+        assert_eq!(unread_from().await, None);
+
+        for (table, key) in [("messages", "community_id"), ("cursors", "community_id"), ("bridges", "discord_guild_id")] {
+            let of = if table == "bridges" { &guild } else { &community_id };
+            db.execute(&format!("DELETE FROM {table} WHERE {key} = $1"), &[of]).await.unwrap();
+        }
     }
 
     #[test]
