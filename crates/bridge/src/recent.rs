@@ -43,6 +43,10 @@ impl RecentIds {
         true
     }
 
+    pub fn contains(&self, id: &str) -> bool {
+        self.set.contains(&key(id))
+    }
+
     pub fn len(&self) -> usize {
         self.order.len()
     }
@@ -82,6 +86,7 @@ mod tests {
         assert!(r.insert(&c));
         assert_eq!(r.len(), 2);
         // a was evicted, b and c are still remembered.
+        assert!(!r.contains(&a) && r.contains(&b));
         assert!(!r.insert(&b));
         assert!(!r.insert(&c));
         assert!(r.insert(&a));

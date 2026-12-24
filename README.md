@@ -21,10 +21,18 @@ never bridged without its community's consent.
 
 ## What works
 
-- **Text both ways**, including long-message splitting, replies, edits,
-  deletes, reactions, and typing indicators.
+- **Text both ways**, including long-message splitting, replies, deletes,
+  reactions, and typing indicators. Edits cross only where they're turned on
+  (`BRIDGE_EDITS=1`, or `"edits": true` in a portal bridge's options).
+- **Custom emoji and shared times**, as each side has them. A Discord emoji
+  shows on Armada; an emoji from Armada is Discord's own when Discord hosts it,
+  else the server's of that name, else `:name:`. A shared time is a `<t:…>` on
+  Discord and a `time` tag on Armada, so everyone reads it in their own zone.
+- **Spoilers**: what one side hides, the other does too, in every part of a
+  message too long for one. A covered file stays covered.
 - **Attachments**, re-hosted to a Blossom server when one is configured, with
-  a CDN-link fallback.
+  a CDN-link fallback. One from Armada that can't be posted is named in its
+  message instead.
 - **Loop prevention** on three layers: proxy tags, puppet identity, and
   mapping rows.
 - **Live control-plane folds** — role and ban changes on the Armada side take

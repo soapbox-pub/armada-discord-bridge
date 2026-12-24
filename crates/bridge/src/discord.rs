@@ -47,7 +47,7 @@ use twilight_model::gateway::GatewayReaction;
 use twilight_model::guild::Emoji;
 use twilight_model::http::attachment::Attachment;
 use twilight_model::id::Id;
-use twilight_model::id::marker::{ChannelMarker, MessageMarker, UserMarker, WebhookMarker};
+use twilight_model::id::marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker, WebhookMarker};
 use twilight_model::user::User;
 use twilight_model::util::ImageHash;
 
@@ -136,6 +136,7 @@ fn wanted_events() -> EventTypeFlags {
         | EventTypeFlags::MESSAGE_CREATE
         | EventTypeFlags::MESSAGE_UPDATE
         | EventTypeFlags::MESSAGE_DELETE
+        | EventTypeFlags::MESSAGE_DELETE_BULK
         | EventTypeFlags::REACTION_ADD
         | EventTypeFlags::REACTION_REMOVE
         | EventTypeFlags::TYPING_START
@@ -143,6 +144,9 @@ fn wanted_events() -> EventTypeFlags {
         | EventTypeFlags::GUILD_UPDATE
         | EventTypeFlags::GUILD_DELETE
         | EventTypeFlags::GUILD_EMOJIS_UPDATE
+        | EventTypeFlags::ROLE_CREATE
+        | EventTypeFlags::ROLE_UPDATE
+        | EventTypeFlags::ROLE_DELETE
         | EventTypeFlags::CHANNEL_CREATE
         | EventTypeFlags::CHANNEL_UPDATE
         | EventTypeFlags::CHANNEL_DELETE
@@ -204,8 +208,7 @@ impl DiscordAdapter {
             .context("discord gateway: could not get the recommended shard count")?
             .model()
             .await?;
-        let shards: Vec<Shard> =
-            twilight_gateway::create_iterator(0..info.shards, info.shards, config, |_, builder| builder.build()).collect();
+        let shards: Vec<Shard> = twilight_gateway::bucket(0, 1, info.shards).map(|id| Shard::with_config(id, config.clone())).collect();
         let (stop_tx, stop_rx) = watch::channel(false);
         let adapter = Arc::new(DiscordAdapter {
             http,
@@ -427,7 +430,6 @@ impl DiscordAdapter {
         webhook: &CachedWebhook,
         username: &str,
         message: &WebhookMessage,
-        embeds: &[Embed],
         files: &[Attachment],
     ) -> Result<twilight_http::Response<Message>, twilight_http::Error> {
         let mentions = no_mentions();
@@ -435,7 +437,6 @@ impl DiscordAdapter {
             .http
             .execute_webhook(webhook.id, &webhook.token)
             .username(username)
-            .embeds(embeds)
             .attachments(files)
             .allowed_mentions(Some(&mentions));
         if !message.content.is_empty() {
@@ -454,7 +455,6 @@ impl WebhookSender for DiscordAdapter {
     async fn send(&self, link: &ChannelLink, message: WebhookMessage) -> anyhow::Result<String> {
         let channel_id = &link.discord_channel_id;
         let webhook = self.webhook_for(channel_id).await?;
-        let embeds: Vec<Embed> = message.embeds.iter().map(|d| description_embed(d)).collect();
         let files: Vec<Attachment> = message
             .files
             .iter()
@@ -462,14 +462,14 @@ impl WebhookSender for DiscordAdapter {
             .map(|(i, f)| Attachment::from_bytes(f.name.clone(), f.data.clone(), i as u64))
             .collect();
         let username = webhook_username(&message.username);
-        let response = match self.execute(&webhook, &username, &message, &embeds, &files).await {
+        let response = match self.execute(&webhook, &username, &message, &files).await {
             Ok(response) => response,
             // Discord's username filter normalizes lookalike characters, so it
             // can reject names our sanitizer passed. Never drop the message
             // over a display name: retry once under a neutral one.
             Err(error) if is_username_rejection(&error) => {
                 tracing::warn!(username = %message.username, "discord rejected webhook username; retrying as {FALLBACK_USERNAME:?}");
-                self.execute(&webhook, FALLBACK_USERNAME, &message, &embeds, &files).await.map_err(|e| {
+                self.execute(&webhook, FALLBACK_USERNAME, &message, &files).await.map_err(|e| {
                     self.forget_dead_webhook(channel_id, &e);
                     api_error(e, "discord webhook send")
                 })?
@@ -524,6 +524,14 @@ impl WebhookSender for DiscordAdapter {
         Some((id.to_string(), animated))
     }
 
+    fn channel_name(&self, id: &str) -> Option<String> {
+        self.known_channel_name(id)
+    }
+
+    fn role_name(&self, guild_id: &str, id: &str) -> Option<String> {
+        self.directory().role_name(guild_id.parse().ok()?, id.parse().ok()?).map(str::to_owned)
+    }
+
     /// React as the bot account (webhooks cannot react). Unicode emoji go
     /// as-is; a custom one arrives as `name:id`.
     async fn react(&self, link: &ChannelLink, discord_message_id: &str, emoji: &str) -> anyhow::Result<()> {
@@ -575,25 +583,6 @@ fn custom_emoji(emoji: &str) -> Option<(&str, &str)> {
     static CUSTOM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_]{2,32}):(\d{1,25})$").unwrap());
     let caps = CUSTOM.captures(emoji)?;
     Some((caps.get(1)?.as_str(), caps.get(2)?.as_str()))
-}
-
-/// A bridged reply/quote: description only.
-fn description_embed(description: &str) -> Embed {
-    Embed {
-        author: None,
-        color: None,
-        description: Some(description.to_owned()),
-        fields: Vec::new(),
-        footer: None,
-        image: None,
-        kind: "rich".to_owned(),
-        provider: None,
-        thumbnail: None,
-        timestamp: None,
-        title: None,
-        url: None,
-        video: None,
-    }
 }
 
 /// [`sanitize_username`], then made acceptable to twilight's own pre-flight
@@ -727,8 +716,6 @@ async fn run_shard(
     }
 }
 
-/// Hand an event to the host. Every handler runs as its own task so one slow
-/// handler cannot stall the shard's heartbeat and event loop.
 /// A text channel as the directory keeps it, or `None` for anything else.
 fn text_channel(channel: &Channel) -> Option<(u64, String, Option<u64>)> {
     (channel.kind == ChannelType::GuildText)
@@ -755,11 +742,15 @@ fn update_directory(adapter: &DiscordAdapter, event: &Event) {
             GuildCreate::Available(guild) => {
                 d.guild_created(guild.id.get(), guild.name.clone(), guild.channels.iter().filter_map(text_channel));
                 d.emoji_listed(guild.id.get(), usable(&guild.emojis));
+                d.roles_listed(guild.id.get(), guild.roles.iter().map(|role| (role.id.get(), role.name.clone())));
             }
             GuildCreate::Unavailable(guild) => d.guild_unavailable(guild.id.get()),
         },
         Event::GuildUpdate(updated) => d.guild_renamed(updated.id.get(), updated.name.clone()),
         Event::GuildEmojisUpdate(updated) => d.emoji_listed(updated.guild_id.get(), usable(&updated.emojis)),
+        Event::RoleCreate(created) => d.role_upserted(created.guild_id.get(), created.role.id.get(), created.role.name.clone()),
+        Event::RoleUpdate(updated) => d.role_upserted(updated.guild_id.get(), updated.role.id.get(), updated.role.name.clone()),
+        Event::RoleDelete(deleted) => d.role_removed(deleted.guild_id.get(), deleted.role_id.get()),
         // An outage (unavailable) keeps what we knew; leaving or deletion does not.
         Event::GuildDelete(deleted) if deleted.unavailable != Some(true) => d.guild_removed(deleted.id.get()),
         Event::ChannelCreate(c) => channel_changed(&mut d, &c.0),
@@ -772,6 +763,8 @@ fn update_directory(adapter: &DiscordAdapter, event: &Event) {
     }
 }
 
+/// Hand an event to the host. Every handler runs as its own task so one slow
+/// handler cannot stall the shard's heartbeat and event loop.
 fn dispatch(adapter: &Arc<DiscordAdapter>, event: Event) {
     update_directory(adapter, &event);
     let events = adapter.events.clone();
@@ -787,7 +780,7 @@ fn dispatch(adapter: &Arc<DiscordAdapter>, event: Event) {
             tokio::spawn(async move { events.on_guild_removed(guild_id).await });
         }
         Event::MessageCreate(created) => {
-            let message = created.0;
+            let message = created.message;
             // Guild-scoped bot commands the host intercepts BEFORE any router
             // (/help, /bridge); returning true consumes the message.
             if events.on_bot_command(&command_message(&message)) {
@@ -799,17 +792,21 @@ fn dispatch(adapter: &Arc<DiscordAdapter>, event: Event) {
         // Discord sends one when a link's preview loads too, which is no edit.
         Event::MessageUpdate(updated) if updated.0.edited_timestamp.is_none() => {}
         Event::MessageUpdate(updated) => {
-            // A full message since API v10; twilight 0.17 models it as one.
+            // A full message since API v10.
             let inbound = to_inbound(&updated.0);
             tokio::spawn(async move { events.on_message_update(inbound).await });
         }
         Event::MessageDelete(deleted) => {
-            let del = DiscordMessageDelete {
-                id: deleted.id.to_string(),
-                channel_id: deleted.channel_id.to_string(),
-                guild_id: deleted.guild_id.map(|g| g.to_string()).unwrap_or_default(),
-            };
+            let del = message_deleted(deleted.id, deleted.channel_id, deleted.guild_id);
             tokio::spawn(async move { events.on_message_delete(del).await });
+        }
+        // What a moderator or a ban takes away at once, a hundred at most.
+        Event::MessageDeleteBulk(deleted) => {
+            tokio::spawn(async move {
+                for id in deleted.ids {
+                    events.on_message_delete(message_deleted(id, deleted.channel_id, deleted.guild_id)).await;
+                }
+            });
         }
         Event::ReactionAdd(added) => {
             let adapter = adapter.clone();
@@ -867,6 +864,10 @@ impl DiscordAdapter {
         };
         Ok(Some(to_reaction(r, user)))
     }
+}
+
+fn message_deleted(id: Id<MessageMarker>, channel: Id<ChannelMarker>, guild: Option<Id<GuildMarker>>) -> DiscordMessageDelete {
+    DiscordMessageDelete { id: id.to_string(), channel_id: channel.to_string(), guild_id: guild.map(|g| g.to_string()).unwrap_or_default() }
 }
 
 fn command_message(m: &Message) -> CommandMessage {
@@ -936,10 +937,9 @@ pub fn to_inbound(m: &Message) -> DiscordInboundMessage {
         attachments: m
             .attachments
             .iter()
-            .map(|a| DiscordAttachmentIn { url: a.url.clone(), filename: Some(a.filename.clone()) })
+            .map(|a| DiscordAttachmentIn::new(&a.url, &a.filename, a.flags.map_or(0, |flags| flags.bits())))
             .collect(),
         mentions: m.mentions.iter().map(mention_ref).collect(),
-        channel_names: HashMap::new(),
         embeds: m.embeds.iter().map(embed_in).collect(),
         webhook_id: m.webhook_id.map(|w| w.to_string()),
         application_id: m.application_id.map(|a| a.to_string()),
@@ -1018,7 +1018,10 @@ mod tests {
             "webhook_id": "1400000000000000004",
             "application_id": "1500000000000000005",
             "message_reference": { "message_id": "1000000000000000009", "channel_id": "1200000000000000002" },
-            "attachments": [{ "id": "1", "filename": "cat.png", "size": 3, "url": "https://cdn/cat.png", "proxy_url": "https://media/cat.png" }],
+            "attachments": [
+                { "id": "1", "filename": "cat.png", "size": 3, "url": "https://cdn/cat.png", "proxy_url": "https://media/cat.png" },
+                { "id": "2", "filename": "end.mp4", "flags": 8, "size": 3, "url": "https://cdn/end.mp4", "proxy_url": "https://media/end.mp4" },
+            ],
         }));
         let inbound = to_inbound(&m);
         assert_eq!(inbound.id, "1100000000000000001");
@@ -1026,7 +1029,8 @@ mod tests {
         assert_eq!(inbound.webhook_id.as_deref(), Some("1400000000000000004"));
         assert_eq!(inbound.application_id.as_deref(), Some("1500000000000000005"));
         assert_eq!(inbound.referenced_message_id.as_deref(), Some("1000000000000000009"));
-        assert_eq!(inbound.attachments, vec![DiscordAttachmentIn { url: "https://cdn/cat.png".into(), filename: Some("cat.png".into()) }]);
+        let files: Vec<_> = inbound.attachments.iter().map(|a| (&*a.url, a.filename.as_deref(), a.covered)).collect();
+        assert_eq!(files, [("https://cdn/cat.png", Some("cat.png"), false), ("https://cdn/end.mp4", Some("end.mp4"), true)]);
         assert_eq!(
             inbound.author.avatar_url.as_deref(),
             Some("https://cdn.discordapp.com/avatars/80351110224678912/8342729096ea3675442027381ff50dfe.png")

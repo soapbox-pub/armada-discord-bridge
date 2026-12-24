@@ -16,7 +16,7 @@ pub use concord::writer_keys::{HeldWriter, HeldWriters, UsableWriter, WriterNeed
 use concord::hex32;
 use nostr::prelude::*;
 
-use crate::relays::{RelayLike, query_all_settled};
+use crate::relays::RelayLike;
 
 /// Read a restricted Channel's writer deliveries off its access plane, from
 /// `since_secs` on. Paged: an access plane carries a delivery per approval,
@@ -27,7 +27,7 @@ pub async fn fetch_writer_deliveries(relays: &dyn RelayLike, community: &Members
     let plane: StreamKey = (&community.access_plane(&channel)).into();
     relays.register_auth_keys(plane.sk.clone().map(Keys::new).into_iter().collect());
     let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).author(plane.pk).since(Timestamp::from_secs(since_secs));
-    let wraps = query_all_settled(relays, filter).await?;
+    let wraps = relays.query_all(filter).await?.events;
     Ok(wraps.iter().filter_map(|w| open_writer_delivery(w, community, f, channel_id_hex)).collect())
 }
 

@@ -1,5 +1,6 @@
 //! What the gateway has told us about the servers and text channels the bot is
-//! in: their names, each channel's newest message id, and each server's emoji.
+//! in: their names, each channel's newest message id, and each server's emoji
+//! and roles.
 //!
 //! Discord pushes all of it — a GUILD_CREATE per server on connect, then
 //! updates — and a boot used to fetch the same facts over REST, three calls per
@@ -7,7 +8,7 @@
 //! global limit of 50 a second, every restart.
 //!
 //! Bounded on purpose (see the discord module on why there is no gateway
-//! cache): one entry per server, text channel the bot can see and emoji,
+//! cache): one entry per server, text channel the bot can see, emoji and role,
 //! removed when they go. No messages, users or members.
 
 use std::collections::{HashMap, HashSet};
@@ -25,6 +26,8 @@ pub struct Directory {
     /// server -> name -> an emoji anyone there may use: its id, and whether
     /// it's animated.
     emoji: HashMap<u64, HashMap<String, (u64, bool)>>,
+    /// server -> role -> its name.
+    roles: HashMap<u64, HashMap<u64, String>>,
     /// Servers READY listed whose GUILD_CREATE has not arrived yet.
     pending: HashSet<u64>,
 }
@@ -64,6 +67,22 @@ impl Directory {
         self.emoji.insert(guild, by_name);
     }
 
+    /// GUILD_CREATE: all of a server's roles.
+    pub fn roles_listed(&mut self, guild: u64, roles: impl IntoIterator<Item = (u64, String)>) {
+        self.roles.insert(guild, roles.into_iter().collect());
+    }
+
+    /// A role was created or updated.
+    pub fn role_upserted(&mut self, guild: u64, id: u64, name: String) {
+        self.roles.entry(guild).or_default().insert(id, name);
+    }
+
+    pub fn role_removed(&mut self, guild: u64, id: u64) {
+        if let Some(roles) = self.roles.get_mut(&guild) {
+            roles.remove(&id);
+        }
+    }
+
     pub fn guild_renamed(&mut self, guild: u64, name: String) {
         if let Some(known) = self.guilds.get_mut(&guild) {
             *known = name;
@@ -75,6 +94,7 @@ impl Directory {
         self.pending.remove(&guild);
         self.guilds.remove(&guild);
         self.emoji.remove(&guild);
+        self.roles.remove(&guild);
         self.channels.retain(|_, c| c.guild != guild);
     }
 
@@ -108,6 +128,10 @@ impl Directory {
 
     pub fn emoji(&self, guild: u64, name: &str) -> Option<(u64, bool)> {
         self.emoji.get(&guild)?.get(name).copied()
+    }
+
+    pub fn role_name(&self, guild: u64, id: u64) -> Option<&str> {
+        self.roles.get(&guild)?.get(&id).map(String::as_str)
     }
 
     /// The newest message the channel has had, as far as the gateway has said;
@@ -208,6 +232,17 @@ mod tests {
         assert_eq!((d.emoji(1, "wave"), d.emoji(1, "dance")), (None, Some((8, false))));
         d.guild_removed(1);
         assert_eq!(d.emoji(1, "dance"), None);
+    }
+
+    #[test]
+    fn knows_a_servers_roles() {
+        let mut d = loaded();
+        d.roles_listed(1, [(5, "Mods".into()), (6, "Bots".into())]);
+        d.role_upserted(1, 5, "Moderators".into());
+        d.role_removed(1, 6);
+        assert_eq!((d.role_name(1, 5), d.role_name(1, 6), d.role_name(2, 5)), (Some("Moderators"), None, None));
+        d.guild_removed(1);
+        assert_eq!(d.role_name(1, 5), None);
     }
 
     #[test]

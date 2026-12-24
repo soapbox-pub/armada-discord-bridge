@@ -3,7 +3,7 @@
 //! Discord message to a Concord rumor. Twilight types never cross into the
 //! router; the adapter converts at the edge.
 
-use std::collections::HashMap;
+use crate::imeta::COVERED;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelLink {
@@ -27,6 +27,18 @@ pub struct DiscordUserRef {
 pub struct DiscordAttachmentIn {
     pub url: String,
     pub filename: Option<String>,
+    /// Covered until its reader uncovers it.
+    pub covered: bool,
+}
+
+impl DiscordAttachmentIn {
+    /// An attachment as Discord describes it: covered if its flags say so, or its
+    /// name as they used to.
+    pub fn new(url: &str, filename: &str, flags: u64) -> Self {
+        const IS_SPOILER: u64 = 1 << 3;
+        let covered = flags & IS_SPOILER != 0 || filename.starts_with(COVERED);
+        DiscordAttachmentIn { url: url.to_owned(), filename: Some(filename).filter(|name| !name.is_empty()).map(str::to_owned), covered }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -67,8 +79,6 @@ pub struct DiscordInboundMessage {
     pub content: String,
     pub attachments: Vec<DiscordAttachmentIn>,
     pub mentions: Vec<DiscordMentionIn>,
-    /// Channel id -> name, for `<#id>` mentions.
-    pub channel_names: HashMap<String, String>,
     pub embeds: Vec<EmbedIn>,
     pub webhook_id: Option<String>,
     pub application_id: Option<String>,

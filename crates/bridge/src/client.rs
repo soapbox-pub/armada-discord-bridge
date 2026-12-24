@@ -6,6 +6,7 @@
 //! a `proxy` tag naming its Discord origin, and the router refuses to bridge any
 //! incoming rumor that has one.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -36,7 +37,7 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 
 use crate::recent::RecentIds;
-use crate::relays::{RelayLike, query_all_settled};
+use crate::relays::RelayLike;
 use crate::writer_keys::{HeldWriters, UsableWriter, fetch_writer_deliveries, take_writer_deliveries, usable_writer, writer_needs};
 
 /// NIP-48 tag stamped on every bridge-published rumor:
@@ -326,9 +327,25 @@ pub struct ConcordClient {
     writers: RwLock<WriterBook>,
     /// Held while the access plane is read, so a burst reads it once.
     writer_read: tokio::sync::Mutex<()>,
-    /// The control editions the last whole read found, by wrap id: what the
-    /// live subscription folds its news onto (see `subscribe_control`).
-    synced: RwLock<Arc<HashMap<EventId, Edition>>>,
+    /// The control editions found so far, for every client of the community.
+    synced: Arc<RwLock<Synced>>,
+    /// See [`ConcordClient::cut_short`].
+    cut_short: Arc<tokio::sync::Notify>,
+}
+
+/// Control editions by wrap id, the addresses they were read at, and the newest root of
+/// whoever read them.
+#[derive(Default)]
+struct Synced {
+    root: Option<(u64, Reverse<String>)>,
+    streams: Vec<PublicKey>,
+    editions: HashMap<EventId, Edition>,
+}
+
+/// Where a community's root comes among all it had: a later epoch after, and of two at one
+/// epoch the lower (CORD-06 §3).
+fn root_order(held: &Membership) -> (u64, Reverse<String>) {
+    (held.root_epoch, Reverse(held.root.to_lowercase()))
 }
 
 impl ConcordClient {
@@ -348,7 +365,8 @@ impl ConcordClient {
             on_kick: RwLock::default(),
             writers: RwLock::default(),
             writer_read: tokio::sync::Mutex::default(),
-            synced: RwLock::default(),
+            synced: Arc::default(),
+            cut_short: Arc::default(),
         })
     }
 
@@ -369,7 +387,8 @@ impl ConcordClient {
             on_kick: RwLock::default(),
             writers: RwLock::default(),
             writer_read: tokio::sync::Mutex::default(),
-            synced: RwLock::default(),
+            synced: with.synced.clone(),
+            cut_short: with.cut_short.clone(),
         })
     }
 
@@ -556,34 +575,57 @@ impl ConcordClient {
     /// bridge was down were mirrored, and a departure is judged from any time
     /// since the member's first window (CORD-03 §1).
     pub async fn sync_control(&self) -> anyhow::Result<Arc<FoldedControl>> {
+        let community = self.community();
+        let (root, streams) = (Some(root_order(&community)), community.control_streams().iter().map(|s| s.pk).collect::<Vec<_>>());
         let (guestbook, guestbook_filter) = self.guestbook_filter();
         // Paged, and each filter on its own: a Community past a relay's REQ
         // cap (a few hundred approval Grants will do it) otherwise folds from
         // its newest editions alone, and every Channel and Role defined
         // before them vanishes.
-        let relays = &*self.relays;
-        let (control, guestbook_wraps) = tokio::try_join!(query_all_settled(relays, self.control_filter()), query_all_settled(relays, guestbook_filter))?;
-        let mut seen = std::collections::HashSet::new();
-        let wraps: Vec<Event> = control.into_iter().chain(guestbook_wraps).filter(|e| seen.insert(e.id)).collect();
-        let (entries, control): (Vec<Event>, Vec<Event>) = wraps.into_iter().partition(|w| guestbook.iter().any(|s| s.pk == w.pubkey));
-        let synced: HashMap<EventId, Edition> = control.iter().filter_map(|w| Some((w.id, self.open_editions(std::slice::from_ref(w)).pop()?))).collect();
-        let folded = self.fold(&synced.values().cloned().collect::<Vec<_>>());
-        *self.synced.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(synced);
-        for wrap in &entries {
+        let (control, entries) = tokio::try_join!(self.relays.query_all(self.control_filter()), self.relays.query_all(guestbook_filter))?;
+        let folded = {
+            let mut synced = self.synced.write().unwrap_or_else(|e| e.into_inner());
+            match self.folded() {
+                // A newer root was taken and read meanwhile, or this client is yet to take it.
+                Some(newer) if synced.root > root => newer,
+                _ => {
+                    // What was found of the same planes before is as true as ever, and this
+                    // read may have been cut short.
+                    if synced.streams != streams {
+                        *synced = Synced { root, streams, editions: HashMap::new() };
+                    }
+                    synced.editions.extend(control.events.iter().filter_map(|w| Some((w.id, self.open_editions(std::slice::from_ref(w)).pop()?))));
+                    self.fold(&synced.editions.values().cloned().collect::<Vec<_>>())
+                }
+            }
+        };
+        for wrap in &entries.events {
             self.take_guestbook(wrap, &guestbook);
         }
-        let mut book = self.guestbook.write().unwrap_or_else(|e| e.into_inner());
-        book.whole = true;
-        book.generation += 1;
+        {
+            let mut book = self.guestbook.write().unwrap_or_else(|e| e.into_inner());
+            book.whole = true;
+            book.generation += 1;
+        }
+        if !control.whole || !entries.whole {
+            let community = &community.community_id[..8];
+            tracing::warn!(community, control = control.whole, guestbook = entries.whole, "no relay could be read to its end");
+            self.cut_short.notify_one();
+        }
         Ok(folded)
+    }
+
+    /// Notified when a [`ConcordClient::sync_control`] may have missed something, by any
+    /// client of the community.
+    pub fn cut_short(&self) -> &Arc<tokio::sync::Notify> {
+        &self.cut_short
     }
 
     /// Whether the root this client reads from is the Community's own, by
     /// what the last whole read found (CORD-05 §1): see
     /// [`concord::community::authenticate_root`].
     pub fn root_verdict(&self) -> concord::community::RootVerdict {
-        let synced = self.synced.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let editions: Vec<Edition> = synced.values().cloned().collect();
+        let editions: Vec<Edition> = self.synced.read().unwrap_or_else(|e| e.into_inner()).editions.values().cloned().collect();
         concord::community::authenticate_root(&self.community(), &editions)
     }
 
@@ -618,9 +660,9 @@ impl ConcordClient {
     /// overwrites on the ranked Roster) and a strict outrank of the author; the
     /// citation is a sync floor, so an uncited moderator hide waits rather than
     /// counting on a Grant this fold hasn't read.
-    pub fn may_hide(&self, deleter: &str, author: &str, channel_id_hex: &str, delete: &Rumor) -> bool {
+    pub fn may_hide(&self, deleter: &str, author: &str, channel_id_hex: &str, cited: Option<&concord::edition::Citation>) -> bool {
         let Some(f) = self.folded() else { return false };
-        f.may_hide_in(deleter, author, channel_id_hex) && f.citation_satisfied(&self.community().id(), deleter, concord::edition::Citation::from_tags(&delete.tags).as_ref())
+        f.may_hide_in(deleter, author, channel_id_hex) && f.citation_satisfied(&self.community().id(), deleter, cited)
     }
 
     /// The Timeouts running now, judged against the current Roster.
@@ -1056,7 +1098,7 @@ impl ConcordClient {
     /// Bounded catch-up: every durable wrap on the channel's streams newer than
     /// `since_secs`, opened and sorted oldest first so the caller can replay
     /// them in order (the mapping table dedupes already-mirrored rumors).
-    /// Returns the chats and the newest wrap timestamp seen, the next cursor.
+    /// Returns the chats and when the newest of their wraps was made, the next cursor.
     pub async fn backfill_channel(&self, channel: &ChannelView, since_secs: u64, limit: usize) -> anyhow::Result<(Vec<OpenedChat>, Option<u64>)> {
         let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(channel_addresses(channel)).since(Timestamp::from_secs(since_secs)).limit(limit);
         // Settled, not every relay: a relay that takes REQs and never answers
@@ -1065,10 +1107,16 @@ impl ConcordClient {
         // this gives up is a post held only by a relay answering more than the
         // grace after the rest, which the ten-second timeout gave up past ten;
         // clients publish to every relay of a community.
-        let wraps = self.relays.query_settled(vec![filter]).await?;
-        let mut chats: Vec<OpenedChat> = wraps.iter().filter_map(|w| open_chat(w, channel)).collect();
+        let read = self.relays.query_settled(vec![filter]).await?;
+        anyhow::ensure!(read.whole, "no relay answered");
+        // Not of one it can't open: that may be under a key that is still to come.
+        let (mut chats, mut newest) = (Vec::new(), None);
+        for wrap in &read.events {
+            let Some(chat) = open_chat(wrap, channel) else { continue };
+            chats.push(chat);
+            newest = newest.max(Some(wrap.created_at.as_secs()));
+        }
         chats.sort_by_key(|c| c.ms);
-        let newest = wraps.iter().map(|w| w.created_at.as_secs()).max();
         Ok((chats, newest))
     }
 
@@ -1136,8 +1184,7 @@ impl ConcordClient {
     /// epoch nor a lower sibling root of the one held (CORD-06 §3).
     pub fn take_base_from(&self, other: &Membership) -> bool {
         let mine = self.community();
-        let healed = other.root_epoch == mine.root_epoch && other.root.to_lowercase() < mine.root.to_lowercase();
-        if other.community_id != mine.community_id || !(other.root_epoch > mine.root_epoch || healed) {
+        if other.community_id != mine.community_id || root_order(other) <= root_order(&mine) {
             return false;
         }
         let mut next = (*mine).clone();
@@ -1170,6 +1217,7 @@ impl ConcordClient {
         let channel = channel_id_hex.to_owned();
         TaskGuard::spawn(async move {
             let mut seen = RecentIds::default();
+            let mut is_due = false;
             'resubscribe: loop {
                 let Some(client) = me.upgrade() else { return };
                 let Some(id) = concord::hex32(&channel) else { return };
@@ -1181,18 +1229,33 @@ impl ConcordClient {
                 let addresses: Vec<PublicKey> = streams.iter().map(|s| s.pk).collect();
                 drop(client);
                 loop {
-                    let Some(wrap) = sub.recv().await else { return };
-                    // A resubscription replays the last minute; what was
-                    // already read is no news.
-                    if !seen.insert(&wrap.id.to_hex()) {
-                        continue;
+                    // Anyone who can reach these addresses can fill them faster than they
+                    // are looked into, so what comes meanwhile only says to look again.
+                    if !std::mem::take(&mut is_due) {
+                        let Some(wrap) = sub.recv().await else { return };
+                        // A resubscription replays the last minute; what was
+                        // already read is no news.
+                        if !seen.insert(&wrap.id.to_hex()) {
+                            continue;
+                        }
                     }
-                    // A rotation arrives as several chunks; let them land.
-                    tokio::time::sleep(KEY_SETTLE).await;
                     let Some(client) = me.upgrade() else { return };
                     let Some(folded) = client.folded() else { continue };
                     let held = client.community();
-                    let intake = crate::key_intake::intake_access_keys(client.relays.as_ref(), &client.primary, &held, &folded).await;
+                    let intake = {
+                        let intake = async {
+                            // A rotation arrives as several chunks; let them land.
+                            tokio::time::sleep(KEY_SETTLE).await;
+                            crate::key_intake::intake_access_keys(client.relays.as_ref(), &client.primary, &held, &folded).await
+                        };
+                        let mut intake = std::pin::pin!(intake);
+                        loop {
+                            tokio::select! {
+                                intake = &mut intake => break intake,
+                                Some(wrap) = sub.recv() => is_due |= seen.insert(&wrap.id.to_hex()),
+                            }
+                        }
+                    };
                     if !intake.learned.is_empty() {
                         let ours = intake.learned.contains(&channel);
                         client.set_community(crate::key_intake::only_for(&held, intake.community, &channel));
@@ -1227,6 +1290,7 @@ impl ConcordClient {
         let since = Timestamp::from_secs((now_ms() / 1000).saturating_sub(60));
         let base_filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(bases.iter().map(|b| b.pk).collect::<Vec<_>>()).since(since);
         let mut sub = self.relays.subscribe(vec![self.control_filter(), guestbook_filter, base_filter]);
+        let streams: Vec<PublicKey> = community.control_streams().iter().map(|s| s.pk).collect();
         let me = Arc::downgrade(self);
         TaskGuard(tokio::spawn(async move {
             let mut editions: HashMap<EventId, Edition> = HashMap::new();
@@ -1243,10 +1307,15 @@ impl ConcordClient {
                             // Community past that loses every Channel and
                             // Role defined before them a moment after a
                             // whole read found them. Its news goes on top of
-                            // what the last whole read held.
-                            let synced = me.synced.read().unwrap_or_else(|e| e.into_inner()).clone();
-                            let all: Vec<Edition> =
-                                synced.iter().filter(|(id, _)| !editions.contains_key(id)).map(|(_, e)| e.clone()).chain(editions.values().cloned()).collect();
+                            // what whole reads found, and stays with it once
+                            // one was made at the same root.
+                            let all: Vec<Edition> = {
+                                let mut synced = me.synced.write().unwrap_or_else(|e| e.into_inner());
+                                if synced.streams == streams {
+                                    synced.editions.extend(editions.drain());
+                                }
+                                synced.editions.iter().filter(|(id, _)| !editions.contains_key(id)).chain(&editions).map(|(_, e)| e.clone()).collect()
+                            };
                             let folded = me.fold(&all);
                             if let Some(f) = &on_fold {
                                 f(folded);
@@ -1276,6 +1345,10 @@ impl ConcordClient {
                     {
                         on_kick(&entry);
                     }
+                    continue;
+                }
+                // Most of what is sent first is known.
+                if me.synced.read().unwrap_or_else(|e| e.into_inner()).editions.contains_key(&wrap.id) {
                     continue;
                 }
                 if let Some(edition) = me.open_editions(std::slice::from_ref(&wrap)).pop() {

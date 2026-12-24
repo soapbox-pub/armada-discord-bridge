@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use bridge::client::{OpenedChat, SendChat};
 use bridge::community::{CommunityRuntime, RESUBSCRIBE_SETTLE};
-use bridge::relays::MemoryRelay;
+use bridge::relays::{MemoryRelay, Read, RelayLike};
 use concord::community::{Membership, PrivateChannelKey};
 use concord::control::{build_channel_edition, build_metadata_edition, seal_edition};
-use concord::edition::EditionMeta;
+use concord::derive::edition_binding;
+use concord::edition::{EditionMeta, build_edition_rumor};
 use concord::nostr::prelude::*;
 use serde_json::json;
 
@@ -37,6 +38,24 @@ impl World {
         let owner = self.owner.public_key().to_hex();
         let rumor = build_channel_edition(&id, &json!({ "name": name, "private": private }), &EditionMeta::first(&owner, None)).unwrap();
         self.relay.inject(seal_edition(&rumor, &self.community.control_write_stream().unwrap(), &self.owner).unwrap());
+    }
+
+    /// Have only `writer` post in the Channel `id`, at an address of its own (CORD-03 §1).
+    fn restrict(&self, id: &[u8; 32], writer: &Keys) {
+        use concord::roster::{VSK_RANKED_ROLE, VSK_WRITERS, everyone_to_json};
+        use concord::writers::{Spell, empty_ledger, ledger_appended, ledger_to_json};
+        let (cid, owner, channel) = (self.community.id(), self.owner.public_key().to_hex(), hex::encode(id));
+        let spell = Spell::Writer { epoch: 1, pk: writer.public_key().to_hex(), root: 0, by: owner.clone(), certifier: None };
+        let ledger = ledger_appended(&empty_ledger(&channel), bridge::client::now_ms(), spell).unwrap();
+        // Ledgers count only where the Roles are ranked.
+        let everyone = everyone_to_json(concord::roles::perm::EVERYONE_DEFAULT, Some(&[channel]));
+        for (vsk, entity, content) in [
+            (VSK_RANKED_ROLE, concord::derive::everyone_locator(&cid), everyone),
+            (VSK_WRITERS, concord::derive::writers_locator(&cid, id), ledger_to_json(&ledger)),
+        ] {
+            let rumor = build_edition_rumor(vsk, &entity, content, &EditionMeta::first(&owner, None).marked(&edition_binding(&cid)));
+            self.relay.inject(seal_edition(&rumor, &self.community.control_write_stream().unwrap(), &self.owner).unwrap());
+        }
     }
 
     async fn open(&self, cursors: Arc<Mutex<usize>>) -> Arc<CommunityRuntime> {
@@ -83,6 +102,10 @@ async fn thirty_bridges_share_two_subscriptions_and_each_hears_only_its_channel(
         let channel = client.channel(&hex::encode(id)).expect("folded");
         let (got, on_chat) = inbox();
         let attachment = rt.attach(&format!("b{i}"), client.clone(), channel.clone(), on_chat);
+        // One is yet to catch up: were it started again, it would go on from here instead.
+        if i > 0 {
+            attachment.caught_up();
+        }
         bridges.push((client, channel, got, attachment));
     }
     // Control plus one merged chat REQ, however many bridges: the cap of 3
@@ -103,7 +126,7 @@ async fn thirty_bridges_share_two_subscriptions_and_each_hears_only_its_channel(
         assert_eq!(got[0].content(), format!("hello {i}"));
         assert_eq!(got[0].channel_id_hex, channel.id_hex);
     }
-    assert_eq!(*cursors.lock().unwrap(), 30);
+    assert_eq!(*cursors.lock().unwrap(), 29);
 
     // And the cap is real: a REQ per bridge, as before, is refused past it.
     let _per_bridge: Vec<_> = bridges.iter().map(|(c, ch, _, _)| c.subscribe_channel(ch, Arc::new(|_| {}), None)).collect();
@@ -141,6 +164,99 @@ async fn detaching_narrows_the_subscription_and_the_last_one_closes_it() {
     drop(rt);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(w.relay.open_subscriptions(), 0);
+}
+
+/// Since when the one chat REQ open asks for each of `channel`'s addresses, once it names
+/// them all.
+async fn chat_since(w: &World, channel: &concord::community::ChannelView) -> Vec<u64> {
+    let since = || {
+        let asked: Vec<Filter> = w.relay.asked().into_iter().flatten().collect();
+        let of = |pk: &PublicKey| {
+            let mut naming = asked.iter().filter(|f| f.authors.as_ref().is_some_and(|authors| authors.contains(pk)));
+            let since = naming.next()?.since?;
+            assert!(naming.next().is_none(), "in place of the one before it");
+            Some(since.as_secs())
+        };
+        bridge::client::channel_addresses(channel).iter().map(of).collect::<Option<Vec<_>>>()
+    };
+    eventually("the chat REQ", || since().is_some()).await;
+    assert_eq!(w.relay.open_subscriptions(), 2);
+    since().unwrap()
+}
+
+#[tokio::test]
+async fn a_replaced_chat_req_goes_on_from_what_was_last_read() {
+    let w = world();
+    let ids: Vec<[u8; 32]> = (0..4).map(|_| concord::random32()).collect();
+    for (i, id) in ids.iter().enumerate() {
+        w.channel(*id, &format!("c{i}"), false);
+    }
+    let rt = w.open(Arc::default()).await;
+    let now = || bridge::client::now_ms() / 1000;
+    let alice = Keys::generate();
+    let clients: Vec<_> = ids.iter().map(|_| rt.client_for(w.community.clone(), Keys::generate())).collect();
+    let channels: Vec<_> = ids.iter().zip(&clients).map(|(id, client)| client.channel(&hex::encode(id)).expect("folded")).collect();
+    // Dated `at` for the relays, which is all they go by.
+    let say = |i: usize, text: &str, at: u64| {
+        let stream = channels[i].current();
+        let tags = concord::stream::channel_binding_tags(&channels[i].id_hex, stream.epoch);
+        let rumor = concord::rumor::Rumor::new(concord::kinds::MESSAGE, text, tags, &alice.public_key().to_hex(), Some(at * 1000), None);
+        let wrap = concord::stream::seal_and_wrap(&rumor, concord::kinds::Plane::Chat, &(&stream.key).into(), &alice, Default::default()).unwrap();
+        let dated = UnsignedEvent::new(wrap.pubkey, Timestamp::from_secs(at), wrap.kind, wrap.tags, wrap.content);
+        w.relay.inject(dated.finalize(&stream.key.keys).unwrap());
+    };
+    let before = now();
+    (0..3).for_each(|i| say(i, "history", before - 200));
+    let inboxes: Vec<_> = ids.iter().map(|_| inbox()).collect();
+    let attach = |i: usize| rt.attach(&format!("b{i}"), clients[i].clone(), channels[i].clone(), inboxes[i].1.clone());
+    let texts = |i: usize| inboxes[i].0.lock().unwrap().iter().map(|chat| chat.content().to_owned()).collect::<Vec<_>>();
+
+    // The first asks for what is new, give or take a sender's clock.
+    let _first = attach(0);
+    let since = async |i: usize| chat_since(&w, &channels[i]).await[0];
+    let first = since(0).await;
+    assert!((before - 60..=now() - 60).contains(&first));
+
+    // The next goes on from there: a relay that was out of reach in between is asked for
+    // this one alone. And what its bridge is new to, it asks for as the first did.
+    let _second = attach(1);
+    assert!((before - 60..=now() - 60).contains(&since(1).await));
+    assert_eq!(since(0).await, first - 300);
+
+    // And from the newest that came, but from no later than now.
+    let ahead = now() + 3_600;
+    say(0, "live", now());
+    say(1, "ahead", ahead);
+    heard(&inboxes[1].0, 1).await;
+    let _third = attach(2);
+    since(2).await;
+    let third = since(0).await;
+    assert!((before - 300..=now() - 300).contains(&third), "{third} {before}");
+
+    // What it had before is not delivered again, nor what was there before a bridge.
+    say(0, "last", now());
+    heard(&inboxes[0].0, 2).await;
+    assert_eq!((texts(0), texts(1), texts(2)), (vec!["live".to_owned(), "last".into()], vec!["ahead".to_owned()], vec![]));
+}
+
+#[tokio::test]
+async fn a_chat_req_that_ended_is_made_anew() {
+    let w = world();
+    let (a, b) = (concord::random32(), concord::random32());
+    w.channel(a, "a", false);
+    w.channel(b, "b", false);
+    let rt = w.open(Arc::default()).await;
+    let client = rt.client_for(w.community.clone(), Keys::generate());
+    let (va, vb) = (client.channel(&hex::encode(a)).unwrap(), client.channel(&hex::encode(b)).unwrap());
+    let (got, on_chat) = inbox();
+    w.relay.cap_subscriptions(1);
+    let _a = rt.attach("a", client.clone(), va.clone(), on_chat.clone());
+    eventually("the chat REQ to be refused", || w.relay.refused_subscriptions() == 1).await;
+    w.relay.cap_subscriptions(CAP);
+    let _b = rt.attach("b", client.clone(), vb.clone(), on_chat);
+    chat_since(&w, &vb).await;
+    client.send_chat(&va, SendChat::message(&Keys::generate(), "to a")).await.unwrap();
+    heard(&got, 1).await;
 }
 
 #[tokio::test]
@@ -201,6 +317,91 @@ async fn a_key_taken_while_running_moves_the_shared_chat_req() {
     client.send_chat(&mods, SendChat::message(&Keys::generate(), "after the rotation")).await.unwrap();
     heard(&got, 1).await;
     assert_eq!(got.lock().unwrap()[0].epoch, 1);
+}
+
+#[tokio::test]
+async fn what_a_writer_posts_under_a_new_key_waits_until_the_bridge_has_it() {
+    use concord::kinds::{self, Plane};
+    let w = world();
+    let (news, writer) = (concord::random32(), Keys::generate());
+    let id = hex::encode(news);
+    w.channel(news, "news", true);
+    w.restrict(&news, &writer);
+    let cursors = Arc::new(Mutex::new(0));
+    let rt = w.open(cursors.clone()).await;
+    let with_key = |epoch: u64| {
+        let mut held = w.community.clone();
+        held.private_channels.push(PrivateChannelKey { id: id.clone(), key: hex::encode(concord::random32()), epoch, name: "news".into(), priors: vec![] });
+        held
+    };
+    let client = rt.client_for(with_key(0), Keys::generate());
+    let (got, on_chat) = inbox();
+    let attached = rt.attach("a", client.clone(), client.channel(&id).unwrap(), on_chat);
+    attached.caught_up();
+    chat_since(&w, &client.channel(&id).unwrap()).await;
+
+    // The Channel's key moves, and one of them posts under it before the bridge has it.
+    let moved = with_key(1);
+    let theirs = rt.client_for(moved.clone(), Keys::generate()).channel(&id).unwrap();
+    let say = |text: &str| {
+        let read: concord::stream::StreamKey = (&theirs.current().key).into();
+        let at_writer = concord::stream::StreamKey { pk: writer.public_key(), sk: Some(writer.secret_key().clone()), ..read };
+        let mut tags = concord::stream::channel_binding_tags(&id, 1);
+        tags.push(vec!["wepoch".into(), "1".into()]);
+        let author = Keys::generate();
+        let rumor = concord::rumor::Rumor::new(kinds::MESSAGE, text, tags, &author.public_key().to_hex(), Some(bridge::client::now_ms()), None);
+        w.relay.inject(concord::stream::seal_and_wrap(&rumor, Plane::Chat, &at_writer, &author, Default::default()).unwrap());
+    };
+    say("one");
+    say("two");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(got.lock().unwrap().is_empty());
+    // Nor has a catch-up read them, so the next one is to go on from before them.
+    let (missed, read_to) = client.backfill_channel(&client.channel(&id).unwrap(), 0, 500).await.unwrap();
+    assert!(missed.is_empty() && read_to.is_none());
+
+    client.set_community(moved);
+    rt.refresh();
+    heard(&got, 2).await;
+    chat_since(&w, &client.channel(&id).unwrap()).await;
+    say("three");
+    heard(&got, 3).await;
+    assert_eq!(got.lock().unwrap().iter().map(|chat| chat.content().to_owned()).collect::<Vec<_>>(), ["one", "two", "three"]);
+    assert_eq!(*cursors.lock().unwrap(), 3);
+}
+
+/// Folded for good, half a Control Plane has no old Channels, Roles or bans.
+#[tokio::test(start_paused = true)]
+async fn a_control_plane_no_relay_was_read_to_the_end_of_is_read_again() {
+    let w = world();
+    (0..6).for_each(|n| w.channel(concord::random32(), &format!("c{n}"), false));
+    // All that a live subscription is sent of what was there before it.
+    w.relay.cap_results(1);
+    w.relay.cut_short(2);
+    let rt = w.open(Arc::default()).await;
+    let channels = || rt.folded().unwrap().channels.len();
+    assert!(channels() < 6);
+
+    // What a bridge finds as it reads it again holds for them all.
+    let started = tokio::time::Instant::now();
+    let client = rt.client_for(w.community.clone(), Keys::generate());
+    client.sync_control().await.unwrap();
+    assert_eq!(channels(), 6);
+    w.channel(concord::random32(), "new", false);
+    eventually("the new channel", || channels() != 6).await;
+    assert_eq!(channels(), 7);
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    // Nor does a read that finds less undo it, and otherwise time does what no bridge did.
+    w.relay.cut_short(2);
+    client.sync_control().await.unwrap();
+    assert_eq!(channels(), 7);
+    w.relay.cut_short(4);
+    let rt = w.open(Arc::default()).await;
+    let channels = || rt.folded().unwrap().channels.len();
+    assert!(channels() < 7);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(channels(), 7);
 }
 
 // ── Refoundings ─────────────────────────────────────────────────────────────
@@ -359,6 +560,63 @@ async fn a_refounding_while_running_moves_each_kept_bridge_and_the_shared_fold_a
     ca.send_chat(&general_now, SendChat::message(&Keys::generate(), "after the refounding")).await.unwrap();
     heard(&got, 1).await;
     assert_eq!(got.lock().unwrap()[0].epoch, 1);
+}
+
+/// A relay that keeps whole reads waiting for their answer.
+struct SlowRelay {
+    relay: MemoryRelay,
+    /// How many of them, from now on.
+    kept: std::sync::atomic::AtomicUsize,
+    answer: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl RelayLike for SlowRelay {
+    async fn query(&self, filters: Vec<Filter>) -> anyhow::Result<Vec<Event>> {
+        self.relay.query(filters).await
+    }
+    async fn query_settled(&self, filters: Vec<Filter>) -> anyhow::Result<Read> {
+        self.relay.query_settled(filters).await
+    }
+    async fn query_all(&self, filter: Filter) -> anyhow::Result<Read> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let read = self.relay.query_all(filter).await;
+        if self.kept.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+            self.answer.notified().await;
+        }
+        read
+    }
+    async fn publish(&self, event: &Event) -> anyhow::Result<()> {
+        self.relay.publish(event).await
+    }
+    fn subscribe(&self, filters: Vec<Filter>) -> bridge::relays::Subscription {
+        self.relay.subscribe(filters)
+    }
+}
+
+/// A plane is read again whenever a read of it was cut short, which can take a minute.
+#[tokio::test]
+async fn a_slow_reading_of_an_older_root_does_not_undo_a_refounding() {
+    let w = world();
+    w.channel(concord::random32(), "general", false);
+    let relay = Arc::new(SlowRelay { relay: w.relay.clone(), kept: 0.into(), answer: Default::default() });
+    let rt = CommunityRuntime::open(w.community.clone(), relay.clone(), None).await.unwrap();
+    // One bridge follows the Refounding, the other's client is yet to.
+    let behind = rt.client_for(w.community.clone(), Keys::generate());
+    let r = refound(&w, &w.community, &[]);
+    let after = concord::random32();
+    let rumor = build_channel_edition(&after, &json!({ "name": "after", "private": false }), &EditionMeta::first(&w.owner.public_key().to_hex(), None)).unwrap();
+    w.relay.inject(seal_edition(&rumor, &r.after.control_write_stream().unwrap(), &w.owner).unwrap());
+
+    relay.kept.store(2, std::sync::atomic::Ordering::SeqCst);
+    let refounding = async {
+        assert!(rt.adopt_base(&r.after).await.unwrap());
+        assert!(rt.folded().unwrap().channels.contains_key(&hex::encode(after)));
+        relay.answer.notify_waiters();
+    };
+    let (folded, ()) = tokio::join!(behind.sync_control(), refounding);
+    assert!(folded.unwrap().channels.contains_key(&hex::encode(after)));
+    assert!(rt.folded().unwrap().channels.contains_key(&hex::encode(after)));
 }
 
 #[tokio::test]

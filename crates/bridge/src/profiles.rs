@@ -64,8 +64,8 @@ impl ProfileResolver for Kind0ProfileResolver {
             let filter = Filter::new().kind(Kind::Metadata).author(pk).limit(1);
             // Settled: this is a display name on the path of a message, and
             // no relay is worth holding the message for.
-            if let Ok(events) = self.relays.query_settled(vec![filter]).await
-                && let Some(newest) = events.iter().max_by_key(|e| e.created_at)
+            if let Ok(read) = self.relays.query_settled(vec![filter]).await
+                && let Some(newest) = read.events.iter().max_by_key(|e| e.created_at)
                 && let Some(p) = profile_from_kind0(&newest.content)
             {
                 value = p;

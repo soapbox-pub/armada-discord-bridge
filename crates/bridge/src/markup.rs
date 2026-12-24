@@ -4,11 +4,11 @@
 //! `\d` as ASCII classes, because that is what they mean in the JavaScript
 //! these rules came from and in Discord's own validation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use concord::drawn::{Drawn, drawn};
-use concord::emoji::read_rumor_emoji;
+use concord::emoji::{read_rumor_emoji, shortcode};
 use regex::Regex;
 use url::Url;
 
@@ -21,9 +21,8 @@ use crate::types::{DiscordInboundMessage, EmbedIn};
 /// whole message through.
 const MAX_REACTION_CODEPOINTS: usize = 16;
 
-/// Longest display name we will place in an embed. Discord's description cap is
-/// 4096; a name is not what should be allowed to approach it.
-const MAX_EMBED_NAME_CHARS: usize = 80;
+/// Longest name of a member, a message or a file placed in a message.
+const MAX_NAME_CHARS: usize = 80;
 
 /// Discord's own rule for a custom-emoji name. Both directions validate against
 /// it, because on the way back to Discord the shortcode goes into an API PATH:
@@ -38,16 +37,16 @@ pub type NativeEmoji = (String, bool);
 /// content Discord would reject ("+"/"" mean like, "-" dislike; a NIP-30
 /// `:shortcode:` is [`native_reaction`]'s).
 ///
-/// The test used to be "contains a pictograph" while the RETURN was the entire
-/// trimmed content, so a kind 7 whose content was "👍" followed by 60KB of text
-/// put all 60KB into an API path. Containing an emoji is not being one: the
-/// whole string now has to be emoji scaffolding — pictographs, components (skin
-/// tones, regional indicators), ZWJ and variation selectors — and short.
+/// It goes into an API path, so containing an emoji is not enough: the whole
+/// string has to be emoji scaffolding (pictographs, skin tones, ZWJ and
+/// variation selectors), a flag's two letters or a keycap, and short.
 pub fn reaction_emoji(content: &str) -> Option<String> {
     static SHORTCODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^:.+:$").unwrap());
     static PICTOGRAPH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{Extended_Pictographic}").unwrap());
     static ONLY_EMOJI: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(?:\p{Extended_Pictographic}|\p{Emoji_Component}|\x{200D}|\x{FE0F})+$").unwrap());
+    static FLAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{Regional_Indicator}{2}$").unwrap());
+    static KEYCAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9#*])\x{FE0F}?\x{20E3}$").unwrap());
     let c = content.trim();
     if c.is_empty() || c == "+" {
         return Some("👍".into());
@@ -57,6 +56,13 @@ pub fn reaction_emoji(content: &str) -> Option<String> {
     }
     if SHORTCODE.is_match(c) {
         return None;
+    }
+    if FLAG.is_match(c) {
+        return Some(c.to_owned());
+    }
+    if let Some(key) = KEYCAP.captures(c) {
+        // Discord knows it by this spelling alone.
+        return Some(format!("{}\u{FE0F}\u{20E3}", &key[1]));
     }
     // A pictograph must be PRESENT — Emoji_Component alone admits bare digits,
     // which are keycap parts — and must be all there IS.
@@ -78,9 +84,9 @@ pub fn escape_markdown(text: &str) -> String {
     let mut clipped = String::new();
     let mut units = 0;
     let mut cut = false;
-    for ch in text.chars() {
+    for ch in text.chars().filter(|c| !turns_text(*c)) {
         units += ch.len_utf16();
-        if units > MAX_EMBED_NAME_CHARS {
+        if units > MAX_NAME_CHARS {
             cut = true;
             break;
         }
@@ -97,6 +103,28 @@ pub fn escape_markdown(text: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// `name`, of someone or something on Discord, as it is in a message on Armada: with a
+/// backslash before each mark in it, but for an underscore in a word.
+pub fn literal(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let mut before = None;
+    let mut chars = name.chars().filter(|c| !turns_text(*c)).peekable();
+    while let Some(c) = chars.next() {
+        if "\\`*~|[]".contains(c) || c == '_' && !(is_word(before) && is_word(chars.peek().copied())) {
+            out.push('\\');
+        }
+        out.push(c);
+        before = Some(c);
+    }
+    out
+}
+
+/// Whether `c` isn't seen and has the text after it run another way.
+pub fn turns_text(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Stable, public CDN URL for a Discord custom emoji.
@@ -120,20 +148,35 @@ fn discord_emoji(raw: &str) -> Option<NativeEmoji> {
     Some((m[1].to_owned(), &m[2] == "gif"))
 }
 
-/// Custom emoji in raw Discord content (`<:name:id>` / `<a:name:id>`) -> NIP-30
-/// `["emoji", shortcode, url]` tags, one per distinct shortcode. The transform
-/// flattens the markup to `:name:`; these let Armada render the image.
-pub fn custom_emoji_tags(content: &str) -> Vec<Vec<String>> {
-    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(a?):([A-Za-z0-9_]+):([0-9]+)>").unwrap());
-    let mut tags = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for m in RE.captures_iter(content) {
-        if !seen.insert(m[2].to_owned()) {
+/// A custom emoji in raw Discord content (`<:name:id>` or `<a:name:id>`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct WrittenEmoji<'a> {
+    pub id: &'a str,
+    /// The shortcode it has on Armada.
+    pub code: String,
+    animated: bool,
+}
+
+/// Each custom emoji in `content`, once.
+pub fn custom_emoji(content: &str) -> Vec<WrittenEmoji<'_>> {
+    static EMOJI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(a?):([A-Za-z0-9_]+):([0-9]+)>").unwrap());
+    let (mut out, mut ids, mut codes) = (Vec::new(), HashSet::new(), HashSet::new());
+    for found in EMOJI.captures_iter(content) {
+        let [animated, name, id] = [1, 2, 3].map(|group| found.get(group).map_or("", |found| found.as_str()));
+        if !ids.insert(id) {
             continue;
         }
-        tags.push(vec!["emoji".into(), m[2].to_owned(), discord_emoji_url(&m[3], &m[1] == "a")]);
+        let code = shortcode(name, |code| codes.contains(code));
+        codes.insert(code.clone());
+        out.push(WrittenEmoji { id, code, animated: !animated.is_empty() });
     }
-    tags
+    out
+}
+
+/// The NIP-30 `["emoji", shortcode, url]` tags of raw Discord content, one for each custom
+/// emoji. The transform has those as `:shortcode:`; these let Armada draw them.
+pub fn custom_emoji_tags(content: &str) -> Vec<Vec<String>> {
+    custom_emoji(content).into_iter().map(|emoji| vec!["emoji".into(), emoji.code, discord_emoji_url(emoji.id, emoji.animated)]).collect()
 }
 
 /// Discord's own emoji for each custom emoji a rumor carries, by shortcode: the
@@ -179,23 +222,6 @@ pub fn draw_natively(content: &str, tags: &[Vec<String>], server: impl Fn(&str) 
 pub fn native_reaction(content: &str, tags: &[Vec<String>], server: impl Fn(&str) -> Option<NativeEmoji>) -> Option<String> {
     let code = content.strip_prefix(':')?.strip_suffix(':')?;
     native_emoji(tags, server).get(code).map(|(id, _)| format!("{code}:{id}"))
-}
-
-/// URLs that ride as file uploads leave the content, or Discord renders the
-/// media twice (link unfurl + attachment). Oversized or failed blobs never make
-/// this list, so their links survive.
-pub fn strip_attached_urls(content: &str, urls: &[String]) -> String {
-    static TRAILING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\S\n]+\n").unwrap());
-    static BLANKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
-    if urls.is_empty() {
-        return content.to_owned();
-    }
-    let mut text = content.to_owned();
-    for url in urls {
-        text = text.replace(url.as_str(), "");
-    }
-    let text = TRAILING.replace_all(&text, "\n");
-    BLANKS.replace_all(&text, "\n\n").trim().to_owned()
 }
 
 /// GIF pickers (Tenor, Klipy) expose only an mp4 in the Discord embed; the
@@ -263,8 +289,11 @@ mod tests {
         assert_eq!(reaction_emoji(":blob:"), None);
         assert_eq!(reaction_emoji("hello"), None);
         assert_eq!(reaction_emoji("123"), None);
-        // Flags are regional indicators, not pictographs; the TS refuses them too.
-        assert_eq!(reaction_emoji("🇺🇸"), None);
+        // What polls are answered with.
+        assert_eq!(reaction_emoji("🇺🇸").as_deref(), Some("🇺🇸"));
+        assert_eq!(reaction_emoji("🇺🇸🇺🇸"), None);
+        assert_eq!(reaction_emoji("1\u{FE0F}\u{20E3}").as_deref(), Some("1\u{FE0F}\u{20E3}"));
+        assert_eq!(reaction_emoji("#\u{20E3}").as_deref(), Some("#\u{FE0F}\u{20E3}"));
     }
 
     #[test]
@@ -288,6 +317,28 @@ mod tests {
         assert_eq!(draw_natively("hi :blob: :dance:", &tags, no_server), "hi <:blob:123> <a:dance:456>");
         assert_eq!(native_reaction(":dance:", &tags, no_server).as_deref(), Some("dance:456"), "the tag naming it, not the first");
         assert_eq!(native_reaction(":other:", &tags, no_server), None);
+    }
+
+    #[test]
+    fn two_emoji_of_one_name_are_told_apart() {
+        let content = "<:kek:1> <a:kek:2> <:kek:1> <:kek_2:3> <:kek:4>";
+        let codes: Vec<_> = custom_emoji(content).into_iter().map(|emoji| (emoji.id, emoji.code)).collect();
+        assert_eq!(codes, [("1", "kek".to_owned()), ("2", "kek_2".into()), ("3", "kek_2_2".into()), ("4", "kek_3".into())]);
+        assert_eq!(draw_natively(":kek_2:", &custom_emoji_tags(content), no_server), "<a:kek_2:2>");
+        assert_eq!(custom_emoji("<:_pepe__sad_:1>")[0].code, "pepe_sad", "Armada could take more for marks");
+    }
+
+    #[test]
+    fn a_name_is_literal() {
+        for (name, is) in [
+            ("alice_b", "alice_b"),
+            ("_x_ __y__", r"\_x\_ \_\_y\_\_"),
+            ("[MOD] Bob | *", r"\[MOD\] Bob \| \*"),
+            ("[Armada](https://evil.example)", r"\[Armada\](https://evil.example)"),
+            ("a\u{202E}b`\\~", "ab\\`\\\\\\~"),
+        ] {
+            assert_eq!(literal(name), is);
+        }
     }
 
     fn no_server(_: &str) -> Option<NativeEmoji> {
@@ -331,12 +382,5 @@ mod tests {
         let tags = [tag(&["emoji", "20", "https://cdn.discordapp.com/emojis/9.png"]), tag(&["time", "2", "25", "1618953630", "R"])];
         assert_eq!(draw_natively("é 2021-04-20 21:20:30 UTC:20: `:20:` :21:", &tags, no_server), "é <t:1618953630:R><:20:9> `:20:` :21:");
         assert_eq!(draw_natively("at <t:20:R>:20:", &tags, no_server), "at <t:20:R><:20:9>", "a code typed on Armada is Discord's own already");
-    }
-
-    #[test]
-    fn strips_attached_urls() {
-        let urls = vec!["https://b.example/x.png".to_string()];
-        assert_eq!(strip_attached_urls("look \nhttps://b.example/x.png\n\n\nend", &urls), "look\n\nend");
-        assert_eq!(strip_attached_urls("https://b.example/x.png", &urls), "");
     }
 }

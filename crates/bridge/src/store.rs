@@ -5,8 +5,10 @@
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use concord::community::ChannelView;
 use deadpool_postgres::Pool;
 
+use crate::client::{channel_addresses, now_ms};
 use crate::types::{ChannelLink, MessageMappingRow, Origin, ReactionMappingRow};
 
 #[async_trait]
@@ -33,14 +35,12 @@ impl PgMappingStore {
         PgMappingStore { pool }
     }
 
-    /// Newest processed wrap timestamp across a channel's stream addresses, or
-    /// `None` when this channel has never been tailed. Fresh bridges do NOT
+    /// Newest processed wrap timestamp across the addresses of a channel, or
+    /// `None` when it has never been tailed. Fresh bridges do NOT
     /// backfill: restored delivery must not replay history into Discord. The
     /// pool merges relays, so cursors live under one sentinel relay_url.
-    pub async fn cursor_get(&self, community_id: &str, stream_pks: &[String]) -> anyhow::Result<Option<u64>> {
-        if stream_pks.is_empty() {
-            return Ok(None);
-        }
+    pub async fn cursor_get(&self, community_id: &str, channel: &ChannelView) -> anyhow::Result<Option<u64>> {
+        let addresses: Vec<String> = channel_addresses(channel).iter().map(|pk| pk.to_hex()).collect();
         let row = self
             .pool
             .get()
@@ -48,14 +48,17 @@ impl PgMappingStore {
             .query_one(
                 "SELECT max(last_seen_at)::bigint AS at FROM cursors
                  WHERE tenant_id = $1 AND community_id = $2 AND stream_pk = ANY($3) AND relay_url = 'pool'",
-                &[&TENANT, &community_id, &stream_pks],
+                &[&TENANT, &community_id, &addresses],
             )
             .await?;
         Ok(row.get::<_, Option<i64>>("at").map(|at| at.max(0) as u64))
     }
 
-    /// Advance (never rewind) the high-water mark for one stream address.
+    /// Advance (never rewind) the high-water mark for one of a channel's addresses. Not
+    /// past now: a wrap dated ahead would have a catch-up pass over all that comes until
+    /// then.
     pub async fn cursor_set(&self, community_id: &str, stream_pk: &str, last_seen_at: u64) -> anyhow::Result<()> {
+        let last_seen_at = last_seen_at.min(now_ms() / 1000);
         self.pool
             .get()
             .await?

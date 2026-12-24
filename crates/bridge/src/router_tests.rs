@@ -29,6 +29,8 @@ struct FakeWebhooks {
     unreacted: Mutex<Vec<(String, String)>>,
     /// The server's own emoji, by name.
     emoji: Mutex<HashMap<String, NativeEmoji>>,
+    /// Channels' names, by id.
+    channels: Mutex<HashMap<String, String>>,
     typing: AtomicUsize,
     seq: AtomicUsize,
 }
@@ -68,6 +70,9 @@ impl WebhookSender for FakeWebhooks {
     }
     fn server_emoji(&self, _: &ChannelLink, name: &str) -> Option<NativeEmoji> {
         self.emoji.lock().unwrap().get(name).cloned()
+    }
+    fn channel_name(&self, id: &str) -> Option<String> {
+        self.channels.lock().unwrap().get(id).cloned()
     }
 }
 
@@ -353,6 +358,21 @@ async fn names_a_puppet_whose_avatar_wont_fetch_all_the_same() {
     let named = h.guestbook_of_kind(kinds::NICKNAME);
     assert_eq!(named.len(), 1);
     assert_eq!((named[0].content.as_str(), Picture::read(&named[0].tags)), ("mk", Ok(None)));
+}
+
+#[tokio::test]
+async fn a_message_read_back_from_history_names_only_whom_nothing_names() {
+    let h = harness();
+    h.read_guestbook().await;
+    let say = |id: &str, display: &str, ms: Option<u64>| {
+        let author = DiscordUserRef { display: display.into(), ..discord_msg().author };
+        h.router.on_discord_message(DiscordInboundMessage { id: id.into(), author, timestamp_ms: ms, ..discord_msg() }, &h.link)
+    };
+    say("1", "account name", Some(now_ms() - 60_000)).await.unwrap();
+    say("2", "server name", None).await.unwrap();
+    say("3", "account name", Some(now_ms() - 60_000)).await.unwrap();
+    let names: Vec<_> = h.guestbook_of_kind(kinds::NICKNAME).into_iter().map(|named| named.content).collect();
+    assert_eq!(names, ["account name", "server name"]);
 }
 
 #[tokio::test]
@@ -853,7 +873,6 @@ async fn concord_reply_names_what_it_answers_above_its_text() {
     let sent = &h.sent()[1];
     let name = fallback_profile(&alice.public_key().to_hex()).name;
     assert_eq!(sent.content, format!("{REPLY_LINE}**{name}** · [jump](https://discord.com/channels/g1/c1/9000)\nsecond"));
-    assert!(sent.embeds.is_empty());
 }
 
 #[tokio::test]
@@ -972,6 +991,196 @@ async fn a_moderator_cannot_hide_a_higher_ranked_members_message() {
     assert!(h.webhooks.deleted.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn what_is_deleted_before_it_comes_is_not_mirrored() {
+    let h = harness();
+    let (alice, moderator) = (Keys::generate(), Keys::generate());
+    let vac = h.promote(&moderator);
+    let posts: Vec<_> = (0..3).map(|i| h.chat(&alice, kinds::MESSAGE, &format!("{i}"), vec![])).collect();
+    let delete = |who: &Keys, what: &OpenedChat, more: Option<Vec<String>>| {
+        h.chat(who, kinds::DELETE, "", [s(&["e", what.rumor_id()])].into_iter().chain(more).collect())
+    };
+    let deletions = [delete(&alice, &posts[0], None), delete(&moderator, &posts[1], Some(vac)), delete(&Keys::generate(), &posts[2], None)];
+    for chat in deletions.iter().chain(&posts) {
+        h.router.on_concord_chat(chat, &h.link).await.unwrap();
+    }
+    assert_eq!(h.sent().iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["2"], "not for a stranger's word");
+
+    let like = h.chat(&alice, kinds::REACTION, "+", vec![s(&["e", posts[2].rumor_id()])]);
+    for chat in [delete(&alice, &like, None), like] {
+        h.router.on_concord_chat(&chat, &h.link).await.unwrap();
+    }
+    assert!(h.webhooks.reactions.lock().unwrap().is_empty());
+
+    for i in 0..EARLY_MAX {
+        let gone = h.chat(&alice, kinds::MESSAGE, &format!("gone {i}"), vec![]);
+        h.router.on_concord_chat(&delete(&alice, &gone, None), &h.link).await.unwrap();
+    }
+    assert_eq!(h.router.early.lock().unwrap().len(), EARLY_MAX);
+
+    // What names no rumor would only take its room.
+    let of_nothing = h.chat(&alice, kinds::DELETE, "", vec![s(&["e", &"a".repeat(28_000)])]);
+    h.router.on_concord_chat(&of_nothing, &h.link).await.unwrap();
+    assert!(h.router.early.lock().unwrap().iter().all(|early| early.target.len() == 64));
+}
+
+/// Mirrored first, each would be public again until its deletion's turn came.
+#[tokio::test]
+async fn a_stretch_of_history_leaves_out_what_it_goes_on_to_delete() {
+    let h = harness();
+    let (alice, moderator, banned) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let vac = h.promote(&moderator);
+    h.ban(&banned.public_key().to_hex());
+    let posts: Vec<_> = (0..6).map(|i| h.chat(&alice, kinds::MESSAGE, &format!("{i}"), vec![])).collect();
+    let delete = |who: &Keys, what: &[usize], more: Option<&Vec<String>>| {
+        let named = what.iter().map(|i| s(&["e", posts[*i].rumor_id()]));
+        h.chat(who, kinds::DELETE, "", named.chain(more.cloned()).collect())
+    };
+    let mut ahead = delete(&alice, &[4], None);
+    ahead.ms += 2 * concord::judge::FUTURE_HOLD_MS + 3_600_000;
+    let deletions =
+        [delete(&alice, &[0, 1], None), delete(&moderator, &[2], Some(&vac)), delete(&Keys::generate(), &[3], None), delete(&banned, &[3], Some(&vac)), ahead];
+    let history: Vec<_> = posts.iter().chain(&deletions).cloned().collect();
+    let left: Vec<_> = h.router.without_deleted(history, &h.link).into_iter().map(|c| (c.kind(), c.content().to_owned())).collect();
+    let said: Vec<_> = left.iter().filter(|(kind, _)| *kind == kinds::MESSAGE).map(|(_, said)| said.as_str()).collect();
+    assert_eq!(said, ["3", "4", "5"]);
+    // Each may name something mirrored before.
+    assert_eq!(left.iter().filter(|(kind, _)| *kind == kinds::DELETE).count(), deletions.len());
+}
+
+#[tokio::test]
+async fn only_so_many_posts_dated_ahead_wait_and_none_goes_out_once_the_bridge_stops() {
+    let h = harness();
+    let alice = Keys::generate();
+    let ahead = |by: u64| {
+        let mut chat = h.chat(&alice, kinds::MESSAGE, &format!("by {by}"), vec![]);
+        chat.ms = now_ms() + super::FUTURE_HOLD_MS + by;
+        chat
+    };
+    let chats: Vec<_> = (0..super::MAX_AHEAD + 5).map(|i| ahead(500 + i as u64)).collect();
+    let post = |chat| h.router.on_concord_chat(chat, &h.link);
+    futures_util::future::try_join_all(chats.iter().map(post)).await.unwrap();
+    assert_eq!(h.sent().len(), super::MAX_AHEAD);
+    assert_eq!((h.router.ahead.load(Ordering::SeqCst), h.router.queued.load(Ordering::SeqCst)), (0, 0));
+
+    let waiting = ahead(60_000);
+    let (waited, _) = tokio::join!(tokio::time::timeout(Duration::from_secs(20), post(&waiting)), async { h.router.stop() });
+    assert!(waited.expect("nor does it go on waiting").unwrap().is_empty());
+    let mirrored = h.rows()[0].concord_rumor_id.clone();
+    for late in [h.chat(&alice, kinds::MESSAGE, "late", vec![]), h.chat(&alice, kinds::REACTION, "+", vec![s(&["e", &mirrored])])] {
+        assert!(h.router.on_concord_chat(&late, &h.link).await.unwrap().is_empty());
+    }
+    assert_eq!(h.sent().len(), super::MAX_AHEAD);
+    assert!(h.webhooks.reactions.lock().unwrap().is_empty());
+}
+
+/// A Blossom that holds each download until it is told to go on.
+struct SlowBlobs(tokio::sync::Semaphore);
+
+#[async_trait]
+impl BlobPort for SlowBlobs {
+    async fn download(&self, _: &str, _: usize) -> anyhow::Result<(Vec<u8>, String)> {
+        self.0.acquire().await?.forget();
+        Ok((b"meow".to_vec(), "image/png".into()))
+    }
+    async fn upload(&self, data: &[u8], _: &str, _: &Keys) -> anyhow::Result<Uploaded> {
+        Ok(Uploaded { url: "https://blossom.example/1".into(), sha256: hex::encode(Sha256::digest(data)) })
+    }
+}
+
+#[tokio::test]
+async fn a_discord_message_deleted_while_its_files_are_copied_stays_there() {
+    let blobs = Arc::new(SlowBlobs(tokio::sync::Semaphore::new(0)));
+    let h = harness_with(|o, _| o.blobs = Some(blobs.clone()));
+    let msg = DiscordInboundMessage { attachments: vec![DiscordAttachmentIn::new("https://cdn.discordapp.com/1.png", "1.png", 0)], ..discord_msg() };
+    let del = DiscordMessageDelete { id: msg.id.clone(), channel_id: "c1".into(), guild_id: "g1".into() };
+    let delete = async {
+        assert_eq!(h.router.on_discord_delete(&del, &h.link).await.unwrap(), None, "nothing to take back yet");
+        blobs.0.add_permits(1);
+    };
+    let (posted, ()) = tokio::join!(h.router.on_discord_message(msg, &h.link), delete);
+    assert_eq!(posted.unwrap(), None);
+    assert!(h.chats().is_empty());
+}
+
+/// Its files can take minutes to copy, and one started again in its place mirrors it too.
+#[tokio::test]
+async fn a_message_on_its_way_stays_where_it_is_once_the_bridge_stops() {
+    let blobs = Arc::new(SlowBlobs(tokio::sync::Semaphore::new(0)));
+    let h = harness_with(|o, _| o.blobs = Some(blobs.clone()));
+    let from_discord = DiscordInboundMessage { attachments: vec![DiscordAttachmentIn::new("https://cdn.discordapp.com/1.png", "1.png", 0)], ..discord_msg() };
+    let picture = "https://blossom.example/2.png";
+    let from_armada = h.chat(&Keys::generate(), kinds::MESSAGE, &format!("see {picture}"), vec![s(&["imeta", &format!("url {picture}"), "m image/png"])]);
+    let stop = async {
+        h.router.stop();
+        blobs.0.add_permits(2);
+    };
+    let (to_armada, to_discord, ()) = tokio::join!(h.router.on_discord_message(from_discord, &h.link), h.router.on_concord_chat(&from_armada, &h.link), stop);
+    assert_eq!((to_armada.unwrap(), to_discord.unwrap()), (None, vec![]));
+    assert!(h.chats().is_empty() && h.sent().is_empty() && h.rows().is_empty());
+}
+
+/// A store that takes its time to note a message.
+struct SlowStore(MemoryMappingStore, tokio::sync::Semaphore);
+
+#[async_trait]
+impl MappingStore for SlowStore {
+    async fn insert(&self, row: &MessageMappingRow) -> anyhow::Result<()> {
+        self.1.acquire().await?.forget();
+        self.0.insert(row).await
+    }
+    async fn by_rumor_id(&self, id: &str) -> anyhow::Result<Vec<MessageMappingRow>> {
+        self.0.by_rumor_id(id).await
+    }
+    async fn by_discord_id(&self, id: &str) -> anyhow::Result<Vec<MessageMappingRow>> {
+        self.0.by_discord_id(id).await
+    }
+    async fn insert_reaction(&self, row: &ReactionMappingRow) -> anyhow::Result<()> {
+        self.0.insert_reaction(row).await
+    }
+    async fn reaction_by_discord(&self, message: &str, user: &str, emoji: &str) -> anyhow::Result<Option<ReactionMappingRow>> {
+        self.0.reaction_by_discord(message, user, emoji).await
+    }
+    async fn reaction_by_rumor_id(&self, id: &str) -> anyhow::Result<Option<ReactionMappingRow>> {
+        self.0.reaction_by_rumor_id(id).await
+    }
+    async fn delete_reaction(&self, id: &str) -> anyhow::Result<()> {
+        self.0.delete_reaction(id).await
+    }
+    async fn count_concord_reactions(&self, message: &str, emoji: &str) -> anyhow::Result<i64> {
+        self.0.count_concord_reactions(message, emoji).await
+    }
+}
+
+#[tokio::test]
+async fn a_discord_message_deleted_before_its_post_is_noted_is_taken_back() {
+    let h = harness();
+    let store = Arc::new(SlowStore(MemoryMappingStore::default(), tokio::sync::Semaphore::new(0)));
+    let router = BridgeRouter::new(
+        h.client.clone(),
+        PuppetCache::new(MASTER),
+        store.clone(),
+        h.webhooks.clone(),
+        Arc::new(crate::profiles::Kind0ProfileResolver::new(Arc::new(h.relay.clone()))),
+        SelfIds { application_id: "app1".into(), webhook_ids: Default::default() },
+        RouterOptions::default(),
+    );
+    let msg = discord_msg();
+    let del = DiscordMessageDelete { id: msg.id.clone(), channel_id: "c1".into(), guild_id: "g1".into() };
+    let delete = async {
+        while h.chats().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(router.on_discord_delete(&del, &h.link).await.unwrap(), None, "it isn't noted yet");
+        store.1.add_permits(1);
+    };
+    let (posted, ()) = tokio::join!(router.on_discord_message(msg, &h.link), delete);
+    let chats = h.chats();
+    let last = &chats.last().unwrap().rumor;
+    assert_eq!((last.kind, last.tag_value("e")), (kinds::DELETE, Some(chats[0].rumor.id.as_str())));
+    assert_eq!(posted.unwrap(), Some(chats[0].rumor.id.clone()));
+}
+
 // ── Reactions ───────────────────────────────────────────────────────────────
 
 fn reaction(user: &str, name: &str, id: Option<&str>) -> DiscordReaction {
@@ -1068,7 +1277,7 @@ async fn edits_cross_both_ways_when_enabled_author_only() {
 fn a_cat(h: &Harness) -> Vec<DiscordAttachmentIn> {
     let cdn = "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=1";
     h.blobs.blobs.lock().unwrap().insert(cdn.into(), (b"png".to_vec(), "image/png".into()));
-    vec![DiscordAttachmentIn { url: cdn.into(), filename: Some("cat.png".into()) }]
+    vec![DiscordAttachmentIn::new(cdn, "cat.png", 0)]
 }
 
 #[tokio::test]
@@ -1100,7 +1309,7 @@ async fn a_discord_edit_brings_its_emoji_and_times_but_not_its_files_again() {
 #[tokio::test]
 async fn a_discord_edit_still_links_the_file_that_wasnt_rehosted() {
     let h = harness_with(|o, blobs| (o.bridge_edits, o.blobs) = (true, Some(blobs.clone() as Arc<dyn BlobPort>)));
-    let video = |signed: &str| DiscordAttachmentIn { url: format!("https://cdn.discordapp.com/attachments/1/3/big.mp4?ex={signed}"), filename: Some("big.mp4".into()) };
+    let video = |signed: &str| DiscordAttachmentIn::new(&format!("https://cdn.discordapp.com/attachments/1/3/big.mp4?ex={signed}"), "big.mp4", 0);
     let msg = DiscordInboundMessage { attachments: [a_cat(&h), vec![video("1")]].concat(), ..discord_msg() };
     h.router.on_discord_message(msg.clone(), &h.link).await.unwrap();
     let sent = h.chats().pop().unwrap().rumor;
@@ -1158,17 +1367,22 @@ async fn an_armada_edit_keeps_the_messages_emoji_and_posts_no_link_to_its_files(
     // An edit of the file's link alone leaves just the file.
     h.router.on_concord_chat(&h.chat(&alice, kinds::EDIT, url, vec![s(&["e", original.rumor_id()])]), &h.link).await.unwrap();
     assert_eq!(shown(), "");
+    // A file that came with an edit isn't posted, and an encrypted one's link is of no use.
+    let added = s(&["imeta", "url https://blossom.example/def", "m image/png", "encryption-algorithm aes-gcm"]);
+    let named = [s(&["e", original.rumor_id()]), s(&["imeta", &format!("url {url}")]), added];
+    h.router.on_concord_chat(&h.chat(&alice, kinds::EDIT, &format!("look\n{url}\nhttps://blossom.example/def"), named.to_vec()), &h.link).await.unwrap();
+    assert_eq!(shown(), "look\n📎 image (couldn't be bridged)");
 }
 
 #[tokio::test]
 async fn only_the_newest_messages_are_remembered_for_their_edits() {
     let h = harness_with(|o, _| o.bridge_edits = true);
-    let carried = |i: usize| Carried { tags: vec![], files: vec![i.to_string()] };
+    let carried = |i: usize| Carried { tags: vec![], files: vec![i.to_string()], ..Default::default() };
     for i in 0..=REMEMBERED {
         h.router.remember(&i.to_string(), carried(i));
     }
     h.router.remember("1", carried(7));
-    let nothing = || Carried { tags: vec![s(&["p", "x"])], files: vec![] };
+    let nothing = || Carried { tags: vec![s(&["p", "x"])], ..Default::default() };
     h.router.remember("nothing", nothing());
     let files = |id: &str| h.router.carried(id).files;
     assert_eq!((files("0"), files("1"), files("2")), (vec![], s(&["7"]), s(&["2"])));
@@ -1177,7 +1391,7 @@ async fn only_the_newest_messages_are_remembered_for_their_edits() {
     assert!(files("1").is_empty(), "an edit that leaves it nothing");
 
     // Nor more bytes than allowed, however few the messages.
-    let tiny = Carried { tags: vec![s(&["emoji", "a", "b"]); 4_000], files: vec![] };
+    let tiny = Carried { tags: vec![s(&["emoji", "a", "b"]); 4_000], ..Default::default() };
     let fit = REMEMBERED_BYTES / tiny.size();
     for i in 0..=fit {
         h.router.remember(&format!("tiny{i}"), tiny.clone());
@@ -1195,7 +1409,7 @@ async fn rehosts_discord_attachments_with_imeta_tags() {
     h.blobs.blobs.lock().unwrap().insert(cdn.into(), (b"png".to_vec(), "application/octet-stream".into()));
     let msg = DiscordInboundMessage {
         content: String::new(),
-        attachments: vec![DiscordAttachmentIn { url: cdn.into(), filename: Some("cat.png".into()) }],
+        attachments: vec![DiscordAttachmentIn::new(cdn, "cat.png", 0)],
         ..discord_msg()
     };
     h.router.on_discord_message(msg, &h.link).await.unwrap();
@@ -1216,7 +1430,7 @@ async fn rehosts_discord_attachments_with_imeta_tags() {
     let gone = DiscordInboundMessage {
         id: "2".into(),
         content: String::new(),
-        attachments: vec![DiscordAttachmentIn { url: "https://cdn.discordapp.com/gone.png".into(), filename: None }],
+        attachments: vec![DiscordAttachmentIn::new("https://cdn.discordapp.com/gone.png", "", 0)],
         ..discord_msg()
     };
     h.router.on_discord_message(gone, &h.link).await.unwrap();
@@ -1258,8 +1472,100 @@ async fn never_attaches_a_blob_it_cannot_decrypt() {
     h.router.on_concord_chat(&chat, &h.link).await.unwrap();
     let sent = h.sent().pop().unwrap();
     assert!(sent.files.is_empty());
-    assert_eq!(sent.content, url);
+    assert_eq!(sent.content, "📎 image (couldn't be bridged)", "a link to ciphertext is of no use");
     assert_eq!(h.blobs.downloads.load(Ordering::SeqCst), 0, "fails closed before downloading");
+}
+
+#[tokio::test]
+async fn covered_files_stay_covered_both_ways() {
+    let h = with_blobs();
+    let cdn = "https://cdn.discordapp.com/attachments/1/2/SPOILER_cat.png?ex=1";
+    h.blobs.blobs.lock().unwrap().insert(cdn.into(), (b"meow".to_vec(), "image/png".into()));
+    let gone = DiscordAttachmentIn::new("https://cdn.discordapp.com/attachments/1/3/end.mp4", "end.mp4", 1 << 3);
+    let msg = DiscordInboundMessage { content: "a || b".into(), attachments: vec![DiscordAttachmentIn::new(cdn, "SPOILER_cat.png", 0), gone], ..discord_msg() };
+    h.router.on_discord_message(msg, &h.link).await.unwrap();
+    let rumor = h.chats().pop().unwrap().rumor;
+    let files = concord::media::files(&rumor.content, &rumor.tags);
+    assert_eq!((files.len(), files[0].spoiler, files[0].name.as_deref()), (1, true, Some("SPOILER_cat.png")));
+    // One that has only its link is covered in the text, where the text's own `||` is no mark of it.
+    assert_eq!(rumor.content, format!("||https://cdn.discordapp.com/attachments/1/3/end.mp4||\na || b\n{}", files[0].url));
+
+    let here = "https://blossom.example/1.png";
+    h.blobs.blobs.lock().unwrap().insert(here.into(), (b"meow".to_vec(), "image/png".into()));
+    let covered = |url: &str, more: &str| s(&["imeta", &format!("url {url}"), "m image/png", "content-warning spoiler", more]);
+    let tags = vec![covered(here, "name cat.png"), covered("https://blossom.example/2.png", "name the_end.png"), s(&["imeta", "url https://blossom.example/3.pdf"])];
+    let text = format!("look {here}\nhttps://blossom.example/2.png https://blossom.example/3.pdf");
+    h.router.on_concord_chat(&h.chat(&Keys::generate(), kinds::MESSAGE, &text, tags), &h.link).await.unwrap();
+    let sent = h.sent().pop().unwrap();
+    assert_eq!(sent.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["SPOILER_cat.png"]);
+    assert_eq!(sent.content, "look \n https://blossom.example/3.pdf\n📎 image (couldn't be bridged)", "its name would tell what is in it");
+}
+
+#[tokio::test]
+async fn a_file_that_is_only_named_uncovers_nothing() {
+    let h = with_blobs();
+    let sealed = s(&["imeta", "url https://blossom.example/1", "m application/pdf", "name a`b.pdf", "encryption-algorithm chacha", "decryption-key 00"]);
+    let tags = vec![sealed, s(&["imeta", "url https://blossom.example/`2.pdf"])];
+    h.router.on_concord_chat(&h.chat(&Keys::generate(), kinds::MESSAGE, "it's ` and ||secret||", tags), &h.link).await.unwrap();
+    // A second backtick would make code of all that is between them.
+    assert_eq!(h.sent().pop().unwrap().content, "it's ` and ||secret||\n📎 a'b.pdf (couldn't be bridged)\nhttps://blossom.example/%602.pdf");
+}
+
+#[tokio::test]
+async fn a_covered_file_that_armada_shows_open_is_covered_in_the_text() {
+    let h = harness_with(|o, blobs| {
+        o.bridge_edits = true;
+        o.blobs = Some(blobs.clone() as Arc<dyn BlobPort>);
+    });
+    let names = ["SPOILER_end.pdf", "SPOILER_end.png", "notes.txt"];
+    let attachments: Vec<_> = names.iter().map(|name| DiscordAttachmentIn::new(&format!("https://cdn.discordapp.com/{name}?ex=1"), name, 0)).collect();
+    for (file, mime) in attachments.iter().zip(["application/pdf", "image/png", "text/plain"]) {
+        h.blobs.blobs.lock().unwrap().insert(file.url.clone(), (file.url.clone().into(), mime.into()));
+    }
+    let msg = DiscordInboundMessage { content: "look".into(), attachments, ..discord_msg() };
+    h.router.on_discord_message(msg.clone(), &h.link).await.unwrap();
+    let rumor = h.chats().pop().unwrap().rumor;
+    let files = concord::media::files(&rumor.content, &rumor.tags);
+    assert_eq!(files.iter().map(|file| file.spoiler).collect::<Vec<_>>(), [true, true, false]);
+    assert_eq!(rumor.content, format!("||{}||\nlook\n{}\n{}", files[0].url, files[1].url, files[2].url));
+
+    // An edit names it again, or Armada would show it below the text, open. Discord signs
+    // its links anew each time.
+    let mut edit = DiscordInboundMessage { content: "look now".into(), ..msg };
+    edit.attachments.iter_mut().for_each(|file| file.url = file.url.replace("ex=1", "ex=2"));
+    h.router.on_discord_edit(&edit, &h.link).await.unwrap();
+    assert_eq!(h.chats().pop().unwrap().rumor.content, format!("||{}||\nlook now", files[0].url));
+}
+
+#[tokio::test]
+async fn a_message_without_text_is_sent_only_with_a_file() {
+    let h = with_blobs();
+    let here = "https://blossom.example/1.png";
+    h.blobs.blobs.lock().unwrap().insert(here.into(), (b"meow".to_vec(), "image/png".into()));
+    let say = |text: &str, tags| h.chat(&Keys::generate(), kinds::MESSAGE, text, tags);
+    assert!(h.router.on_concord_chat(&say(" \n", vec![]), &h.link).await.unwrap().is_empty());
+    let blank = format!("{here}{}", "\n".repeat(5_000));
+    h.router.on_concord_chat(&say(&blank, vec![s(&["imeta", &format!("url {here}"), "m image/png"])]), &h.link).await.unwrap();
+    let sent = h.sent();
+    assert_eq!((sent.len(), sent[0].content.as_str(), sent[0].files.len()), (1, "", 1));
+}
+
+#[tokio::test]
+async fn a_channel_is_named_on_armada() {
+    let h = harness();
+    h.webhooks.channels.lock().unwrap().insert("42".into(), "general".into());
+    h.router.on_discord_message(DiscordInboundMessage { content: "see <#42>, not <#43>".into(), ..discord_msg() }, &h.link).await.unwrap();
+    assert_eq!(h.chats()[0].rumor.content, "see #general, not <#43>");
+}
+
+#[tokio::test]
+async fn a_me_message_is_an_action_on_discord() {
+    let h = harness();
+    let said = |text: &str| h.chat(&Keys::generate(), kinds::MESSAGE, &format!("{}{text}", concord::chat::ACTION_PREFIX), vec![]);
+    for (text, shown) in [("waves ||a||", "_waves ||a||_"), ("is at a_b", "*is at a_b*"), ("a_b *c*", "a_b *c*")] {
+        h.router.on_concord_chat(&said(text), &h.link).await.unwrap();
+        assert_eq!(h.sent().pop().unwrap().content, shown);
+    }
 }
 
 #[tokio::test]
@@ -1429,6 +1735,18 @@ async fn keeps_a_sender_chosen_filename_out_of_the_multipart_header() {
     let name = &h.sent()[0].files[0].name;
     assert!(!name.contains(['/', '"', '\r', '\n']), "{name}");
     assert!(!name.starts_with('.') && name.ends_with(".png"), "{name}");
+}
+
+#[tokio::test]
+async fn a_file_is_asked_for_where_else_it_is_said_to_be() {
+    let h = with_blobs();
+    let (gone, there) = ("https://blossom.example/abc123", "https://other.example/abc123");
+    h.blobs.blobs.lock().unwrap().insert(there.into(), (b"meow".to_vec(), "image/png".into()));
+    let imeta = s(&["imeta", &format!("url {gone}"), "m image/png", &format!("fallback {there}")]);
+    h.router.on_concord_chat(&h.chat(&Keys::generate(), kinds::MESSAGE, &format!("look {gone}"), vec![imeta]), &h.link).await.unwrap();
+    let sent = &h.sent()[0];
+    assert_eq!((sent.content.as_str(), sent.files.len()), ("look", 1));
+    assert_eq!(sent.files[0].data, b"meow");
 }
 
 #[tokio::test]

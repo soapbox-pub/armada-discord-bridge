@@ -80,7 +80,7 @@ pub async fn intake_direct_invite_keys(
     // for this start only; it fails "channel not found" and retries.
     let scans = relay_sets.iter().map(|relays| relays.query_settled(vec![filter.clone()]));
     let mut wraps: HashMap<EventId, Event> = HashMap::new();
-    for event in futures_util::future::join_all(scans).await.into_iter().flat_map(Result::unwrap_or_default) {
+    for event in futures_util::future::join_all(scans).await.into_iter().flatten().flat_map(|read| read.events) {
         wraps.insert(event.id, event);
     }
     // Oldest first, so a later vend at the same epoch never undoes an earlier one.
@@ -154,7 +154,7 @@ pub async fn intake_access_keys(relays: &dyn RelayLike, identity: &Keys, communi
         if !wanted.is_empty() {
             relays.register_auth_keys(auth_keys(wanted.iter().map(|(_, s)| s)));
             let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(wanted.iter().map(|(_, s)| s.pk).collect::<Vec<_>>()).limit(SCAN_LIMIT);
-            let mut wraps = relays.query_settled(vec![filter]).await.unwrap_or_default();
+            let mut wraps = relays.query_settled(vec![filter]).await.unwrap_or_default().events;
             wraps.sort_by_key(|w| w.created_at);
             for wrap in &wraps {
                 let Some((channel_hex, plane)) = wanted.iter().find(|(_, s)| s.pk == wrap.pubkey) else { continue };
@@ -188,7 +188,7 @@ pub async fn intake_access_keys(relays: &dyn RelayLike, identity: &Keys, communi
         let streams: Vec<StreamKey> = addresses.iter().map(|(g, _, _)| g.into()).collect();
         relays.register_auth_keys(auth_keys(&streams));
         let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(streams.iter().map(|s| s.pk).collect::<Vec<_>>()).limit(SCAN_LIMIT);
-        let wraps = relays.query_settled(vec![filter]).await.unwrap_or_default();
+        let wraps = relays.query_settled(vec![filter]).await.unwrap_or_default().events;
         let parsed = wraps
             .iter()
             .filter_map(|w| {
@@ -250,7 +250,7 @@ pub async fn intake_base_rotations(relays: &dyn RelayLike, identity: &Keys, comm
 pub async fn fetch_base_rotations(relays: &dyn RelayLike, address: StreamKey) -> Vec<Event> {
     relays.register_auth_keys(auth_keys([&address]));
     let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).author(address.pk).limit(SCAN_LIMIT);
-    relays.query_settled(vec![filter]).await.unwrap_or_default()
+    relays.query_settled(vec![filter]).await.unwrap_or_default().events
 }
 
 /// [`intake_base_rotations`] over any source of the wraps at an address: what

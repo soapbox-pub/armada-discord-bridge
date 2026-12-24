@@ -718,6 +718,28 @@ async fn follows_a_rotation_while_running() {
     assert_eq!(changes.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
+/// Anyone let into a Channel can fill the address its keys are handed out at.
+#[tokio::test(start_paused = true)]
+async fn a_flood_of_deliveries_is_not_looked_into_one_by_one() {
+    let w = world();
+    let bridge = Keys::generate();
+    let (id, key) = ([0x85; 32], [0x86; 32]);
+    let folded = ranked_fold(&w, id, key, &bridge);
+    let client = ConcordClient::new(w.community.clone(), Arc::new(w.relay.clone()), bridge.clone());
+    client.set_folded(folded);
+    let _watch = client.follow_channel_keys(&hex::encode(id), Arc::new(|| {}));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let before = w.relay.queries();
+    (0..50).for_each(|_| w.deliver(&w.owner, &Keys::generate(), id, 1, key));
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    let asked = w.relay.queries() - before;
+    assert!((1..=4).contains(&asked), "{asked}");
+    // Nor is what comes last, or meanwhile, passed over.
+    w.deliver(&w.owner, &bridge, id, 1, key);
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert_eq!(client.community().private_channels.len(), 1);
+}
+
 #[tokio::test]
 async fn a_converted_channels_public_era_reads_and_stands_up_to_when_it_went_private() {
     use concord::judge::Verdict;

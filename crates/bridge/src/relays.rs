@@ -29,23 +29,28 @@
 //! Key custody is not pooled by sharing a hub: the hub only opens connections
 //! as these keys; which bridge may read which channel is `CommunityRuntime`'s.
 //!
-//! Every event is signature-checked before anyone sees it: relay-pool leaves
-//! that to its consumer, and a relay is not trusted to have done it.
+//! relay-pool checks every event's id and signature before anyone sees it: a
+//! relay is not trusted to have done it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nostr::prelude::*;
-use relay_pool::{Pool, PoolEvent};
-use tokio::sync::mpsc;
+pub use relay_pool::Read;
+use relay_pool::{Limits, Pool, PoolEvent};
+use tokio::sync::{Semaphore, mpsc};
 
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PUBLISH_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long a settled query waits for the rest once one relay has answered.
 /// Healthy relays answer well inside it (0.3-1s, 2026-10-16).
 pub const SETTLE_GRACE: Duration = Duration::from_secs(2);
+/// All that a whole read may take, which has to fit in a stage of a bridge's start.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// What a whole read may hold, a dozen of which may run at once.
+pub const READ_BYTES: usize = 64 << 20;
 
 /// One-shot queries in flight per hub. Each is a REQ on every relay of the
 /// hub, on top of its standing subscriptions: unbounded, a community's boot
@@ -59,8 +64,9 @@ pub const HUB_QUERY_CONCURRENCY: usize = 8;
 /// leaves room for the merged standing REQs (a few per relay).
 pub const SHARED_HUB_QUERY_CONCURRENCY: usize = 12;
 
-/// Bound on the process-wide verified-signature memo.
-const VERIFIED_MAX: usize = 200_000;
+/// Whole reads in flight per relay list. Whoever runs a community's relays can have each
+/// take, and hold, all that one may.
+const RELAYS_READ_CONCURRENCY: usize = 4;
 
 /// Every relay refused a publish (or none answered in time). Its own type so a
 /// caller can tell relays pushing back, which is worth waiting out, from a
@@ -90,9 +96,12 @@ pub trait RelayLike: Send + Sync {
     /// Like `query`, but stops waiting [`SETTLE_GRACE`] after the first relay
     /// answers; see [`Pool::query_settled`]. Only for a caller that hears
     /// what a late relay holds some other way, or can afford not to.
-    async fn query_settled(&self, filters: Vec<Filter>) -> anyhow::Result<Vec<Event>> {
-        self.query(filters).await
-    }
+    async fn query_settled(&self, filters: Vec<Filter>) -> anyhow::Result<Read>;
+
+    /// Every event `filter` matches, newest first, past the cap that relays put on one
+    /// REQ; see [`Pool::query_all`]. For a read that must be whole: without the Control
+    /// Plane's oldest editions, the Channels and Roles they define are gone.
+    async fn query_all(&self, filter: Filter) -> anyhow::Result<Read>;
 
     /// The first relay holding a match wins; see [`Pool::query_race`].
     async fn query_race(&self, filters: Vec<Filter>) -> Vec<Event> {
@@ -121,17 +130,28 @@ pub trait RelayLike: Send + Sync {
 /// exposed, reading events means owning the whole subscription.
 pub struct Subscription {
     events: mpsc::UnboundedReceiver<Event>,
-    _guard: Box<dyn Send + Sync>,
+    req: Box<dyn StandingReq>,
+}
+
+/// The REQ of a [`Subscription`], which ends as it is dropped.
+pub trait StandingReq: Send + Sync {
+    /// Have it ask for `filters` from now on.
+    fn replace(&self, filters: Vec<Filter>);
 }
 
 impl Subscription {
-    pub fn new(events: mpsc::UnboundedReceiver<Event>, guard: impl Send + Sync + 'static) -> Self {
-        Subscription { events, _guard: Box::new(guard) }
+    pub fn new(events: mpsc::UnboundedReceiver<Event>, req: impl StandingReq + 'static) -> Self {
+        Subscription { events, req: Box::new(req) }
     }
 
     /// The next verified event; `None` once the subscription is gone.
     pub async fn recv(&mut self) -> Option<Event> {
         self.events.recv().await
+    }
+
+    /// Ask for `filters` instead, which loses nothing that is already on its way.
+    pub fn replace(&self, filters: Vec<Filter>) {
+        self.req.replace(filters);
     }
 }
 
@@ -139,7 +159,7 @@ impl Subscription {
 pub struct Hub {
     pool: Pool,
     routes: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Event>>>>,
-    queries: tokio::sync::Semaphore,
+    queries: Semaphore,
     /// Per kind of query: how many ran, the time they waited for a slot, and
     /// the time they held one. See [`Hub::take_query_report`].
     query_times: Mutex<HashMap<String, (u32, Duration, Duration)>>,
@@ -189,12 +209,12 @@ impl Hub {
         };
         let routes: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Event>>>> = Arc::default();
         tokio::spawn(dispatch(rx, Arc::downgrade(&routes)));
-        Arc::new(Hub { pool, routes, queries: tokio::sync::Semaphore::new(queries), query_times: Mutex::default() })
+        Arc::new(Hub { pool, routes, queries: Semaphore::new(queries), query_times: Mutex::default() })
     }
 
     /// A handle reading and writing `urls` over this hub's connections.
     pub fn relays(self: &Arc<Self>, urls: Vec<String>) -> Relays {
-        Relays { hub: self.clone(), urls }
+        Relays { hub: self.clone(), urls, reads: Arc::new(Semaphore::new(RELAYS_READ_CONCURRENCY)) }
     }
 
     pub fn connected(&self) -> Vec<String> {
@@ -205,12 +225,21 @@ impl Hub {
         self.pool.stats()
     }
 
-    /// Run one query under the hub's limit, recording its wait and hold.
-    async fn timed<T>(&self, label: String, run: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
+    /// Run one query under the hub's limit, recording its wait and hold. A whole read that
+    /// takes longer than any other query may goes on without its slot: a few of those, on
+    /// relays made for it, would keep every other community waiting.
+    async fn timed<T>(&self, label: String, run: impl Future<Output = T>) -> anyhow::Result<T> {
         let asked = Instant::now();
-        let _slot = self.queries.acquire().await?;
+        let slot = self.queries.acquire().await?;
         let got = Instant::now();
-        let out = run.await;
+        let mut run = std::pin::pin!(run);
+        let out = match tokio::time::timeout(QUERY_TIMEOUT, &mut run).await {
+            Ok(out) => out,
+            Err(_) => {
+                drop(slot);
+                run.await
+            }
+        };
         let (waited, held) = (got - asked, got.elapsed());
         let mut times = self.query_times.lock().unwrap_or_else(|e| e.into_inner());
         let row = times.entry(label).or_default();
@@ -239,9 +268,6 @@ async fn dispatch(mut rx: mpsc::UnboundedReceiver<PoolEvent>, routes: Weak<Mutex
     while let Some(ev) = rx.recv().await {
         let PoolEvent::Event { sub_id, event, .. } = ev else { continue };
         let Some(routes) = routes.upgrade() else { return };
-        if !verify_once(&event) {
-            continue;
-        }
         let tx = routes.lock().unwrap_or_else(|e| e.into_inner()).get(&sub_id).cloned();
         if let Some(tx) = tx {
             let _ = tx.send(event);
@@ -249,41 +275,13 @@ async fn dispatch(mut rx: mpsc::UnboundedReceiver<PoolEvent>, routes: Weak<Mutex
     }
 }
 
-/// Verify an event's id and signature, remembering signatures already checked.
-///
-/// The id is recomputed every time — it is what binds the id to the content —
-/// but a signature over an id is remembered: community history arrives once
-/// per relay per reader, and re-verifying each copy was about a quarter of all
-/// boot CPU in the TypeScript bridge (2026-09-24 profile).
-pub fn verify_once(event: &Event) -> bool {
-    static VERIFIED: Mutex<Option<HashSet<(EventId, Signature)>>> = Mutex::new(None);
-    if !event.verify_id() {
-        return false;
-    }
-    let key = (event.id, event.sig);
-    {
-        let memo = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
-        if memo.as_ref().is_some_and(|m| m.contains(&key)) {
-            return true;
-        }
-    }
-    if !event.verify_signature() {
-        return false;
-    }
-    let mut memo = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
-    let memo = memo.get_or_insert_with(HashSet::new);
-    if memo.len() >= VERIFIED_MAX {
-        memo.clear();
-    }
-    memo.insert(key);
-    true
-}
-
 /// A relay list over a shared [`Hub`].
 #[derive(Clone)]
 pub struct Relays {
     hub: Arc<Hub>,
     urls: Vec<String>,
+    /// Shared with its clones: see [`RELAYS_READ_CONCURRENCY`].
+    reads: Arc<Semaphore>,
 }
 
 impl Relays {
@@ -297,42 +295,8 @@ impl Relays {
 
     /// The same connections aimed at a different relay list.
     pub fn with_urls(&self, urls: Vec<String>) -> Relays {
-        Relays { hub: self.hub.clone(), urls }
+        Relays { hub: self.hub.clone(), urls, reads: self.reads.clone() }
     }
-}
-
-/// Every event matching `filter`, newest first, past the cap relays put on
-/// one REQ. A relay answers a bare filter with its newest few hundred and an
-/// EOSE that doesn't say it stopped short, so a read that must be whole (the
-/// Control Plane: lose its oldest editions and the Channels and Roles they
-/// define are gone) asks again below the oldest timestamp it got, until a
-/// page comes back empty. `until` is inclusive, so events sharing the
-/// boundary second come back and are deduped. A page of nothing new means one
-/// second holds more than a relay's whole page (real Control Planes put a few
-/// dozen in a second at most): REQ can't reach the rest of that second, so the
-/// read steps past it rather than stopping there.
-pub async fn query_all_settled(relays: &dyn RelayLike, filter: Filter) -> anyhow::Result<Vec<Event>> {
-    /// A backstop against a relay that ignores `until`.
-    const MAX_PAGES: usize = 200;
-    let mut seen: HashSet<EventId> = HashSet::new();
-    let mut out: Vec<Event> = Vec::new();
-    let mut until: Option<Timestamp> = None;
-    for _ in 0..MAX_PAGES {
-        let page_filter = match until {
-            Some(t) => filter.clone().until(t),
-            None => filter.clone(),
-        };
-        let page = relays.query_settled(vec![page_filter]).await?;
-        let Some(oldest) = page.iter().map(|e| e.created_at).min() else { break };
-        let before = out.len();
-        out.extend(page.into_iter().filter(|e| seen.insert(e.id)));
-        let next = if out.len() > before { oldest } else { Timestamp::from_secs(oldest.as_secs().saturating_sub(1)) };
-        if until == Some(next) || oldest.as_secs() == 0 {
-            break;
-        }
-        until = Some(next);
-    }
-    Ok(newest_first(out))
 }
 
 fn newest_first(mut events: Vec<Event>) -> Vec<Event> {
@@ -345,19 +309,27 @@ impl RelayLike for Relays {
     async fn query(&self, filters: Vec<Filter>) -> anyhow::Result<Vec<Event>> {
         let label = query_label("all", &filters);
         let events = self.hub.timed(label, self.hub.pool.query(&self.urls, filters, QUERY_TIMEOUT)).await?;
-        Ok(newest_first(events.into_iter().filter(verify_once).collect()))
+        Ok(newest_first(events))
     }
 
-    async fn query_settled(&self, filters: Vec<Filter>) -> anyhow::Result<Vec<Event>> {
+    async fn query_settled(&self, filters: Vec<Filter>) -> anyhow::Result<Read> {
         let label = query_label("settled", &filters);
-        let events = self.hub.timed(label, self.hub.pool.query_settled(&self.urls, filters, QUERY_TIMEOUT, SETTLE_GRACE)).await?;
-        Ok(newest_first(events.into_iter().filter(verify_once).collect()))
+        let read = self.hub.timed(label, self.hub.pool.query_settled(&self.urls, filters, QUERY_TIMEOUT, SETTLE_GRACE)).await?;
+        Ok(Read { events: newest_first(read.events), ..read })
+    }
+
+    async fn query_all(&self, filter: Filter) -> anyhow::Result<Read> {
+        let label = query_label("whole", std::slice::from_ref(&filter));
+        let limits = Limits { page: QUERY_TIMEOUT, grace: Some(SETTLE_GRACE), total: READ_TIMEOUT, bytes: READ_BYTES };
+        let _slot = self.reads.acquire().await?;
+        let read = self.hub.timed(label, self.hub.pool.query_all(&self.urls, filter, limits)).await?;
+        Ok(Read { events: newest_first(read.events), ..read })
     }
 
     async fn query_race(&self, filters: Vec<Filter>) -> Vec<Event> {
         let label = query_label("race", &filters);
         let Ok(events) = self.hub.timed(label, self.hub.pool.query_race(&self.urls, filters, QUERY_TIMEOUT)).await else { return vec![] };
-        newest_first(events.into_iter().filter(verify_once).collect())
+        newest_first(events)
     }
 
     async fn publish(&self, event: &Event) -> anyhow::Result<()> {
@@ -375,7 +347,7 @@ impl RelayLike for Relays {
         let (tx, rx) = mpsc::unbounded_channel();
         self.hub.routes.lock().unwrap_or_else(|e| e.into_inner()).insert(sub_id.clone(), tx);
         self.hub.pool.subscribe(&sub_id, &self.urls, filters);
-        Subscription::new(rx, Unsubscribe { hub: self.hub.clone(), sub_id })
+        Subscription::new(rx, HubReq { hub: self.hub.clone(), sub_id, urls: self.urls.clone() })
     }
 
     fn register_auth_keys(&self, keys: Vec<Keys>) {
@@ -383,12 +355,19 @@ impl RelayLike for Relays {
     }
 }
 
-struct Unsubscribe {
+struct HubReq {
     hub: Arc<Hub>,
     sub_id: String,
+    urls: Vec<String>,
 }
 
-impl Drop for Unsubscribe {
+impl StandingReq for HubReq {
+    fn replace(&self, filters: Vec<Filter>) {
+        self.hub.pool.subscribe(&self.sub_id, &self.urls, filters);
+    }
+}
+
+impl Drop for HubReq {
     fn drop(&mut self) {
         self.hub.pool.unsubscribe(&self.sub_id);
         self.hub.routes.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.sub_id);
@@ -405,7 +384,7 @@ pub struct MemoryRelay {
 #[derive(Default)]
 struct MemoryState {
     events: Vec<Event>,
-    subs: Vec<(u64, Vec<Filter>, mpsc::UnboundedSender<Event>)>,
+    subs: Vec<MemorySub>,
     next_sub: u64,
     refuse: bool,
     max_subs: Option<usize>,
@@ -416,9 +395,50 @@ struct MemoryState {
     queries: usize,
     /// Answer at most this many events per filter, as real relays do.
     max_results: Option<usize>,
+    /// How many more settled and whole reads are cut short.
+    cuts: usize,
+}
+
+/// A standing subscription, which gets each event once, as relay-pool's do.
+struct MemorySub {
+    id: u64,
+    filters: Vec<Filter>,
+    tx: mpsc::UnboundedSender<Event>,
+    seen: std::collections::HashSet<EventId>,
+}
+
+impl MemorySub {
+    fn send(&mut self, event: &Event) {
+        if self.seen.insert(event.id) {
+            let _ = self.tx.send(event.clone());
+        }
+    }
 }
 
 impl MemoryState {
+    fn cut_short(&mut self) -> bool {
+        let is_cut = self.cuts > 0;
+        self.cuts -= usize::from(is_cut);
+        is_cut
+    }
+
+    /// The stored events that `filters` match, newest first and, under a cap, only the
+    /// newest of each filter's.
+    fn stored(&self, filters: &[Filter]) -> Vec<Event> {
+        let mut out: Vec<Event> = Vec::new();
+        for f in filters {
+            let mut matched: Vec<&Event> = self.events.iter().filter(|e| self.serves(e) && f.match_event(e, MatchEventOptions::default())).collect();
+            matched.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+            matched.truncate(f.limit.unwrap_or(usize::MAX).min(self.max_results.unwrap_or(usize::MAX)));
+            for e in matched {
+                if !out.iter().any(|o| o.id == e.id) {
+                    out.push(e.clone());
+                }
+            }
+        }
+        newest_first(out)
+    }
+
     /// What a gated relay hands this connection: a kind-1059 wrap only when
     /// it has authenticated as the wrap's author or a `p`-tagged recipient.
     fn serves(&self, e: &Event) -> bool {
@@ -432,15 +452,32 @@ impl MemoryState {
 /// Closes a memory subscription when dropped, as a real relay's CLOSE would:
 /// a fake whose subscriptions outlive their handles hides exactly the bug of
 /// dropping one too early.
-struct MemoryUnsubscribe {
+struct MemoryReq {
     state: Weak<Mutex<MemoryState>>,
     id: u64,
 }
 
-impl Drop for MemoryUnsubscribe {
+impl StandingReq for MemoryReq {
+    fn replace(&self, filters: Vec<Filter>) {
+        let Some(state) = self.state.upgrade() else { return };
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = st.stored(&filters);
+        if let Some(sub) = st.subs.iter_mut().find(|sub| sub.id == self.id) {
+            sub.filters = filters;
+            stored.iter().for_each(|event| sub.send(event));
+        }
+    }
+}
+
+/// One the relay refused.
+impl StandingReq for () {
+    fn replace(&self, _filters: Vec<Filter>) {}
+}
+
+impl Drop for MemoryReq {
     fn drop(&mut self) {
         if let Some(state) = self.state.upgrade() {
-            state.lock().unwrap_or_else(|e| e.into_inner()).subs.retain(|(id, _, _)| *id != self.id);
+            state.lock().unwrap_or_else(|e| e.into_inner()).subs.retain(|sub| sub.id != self.id);
         }
     }
 }
@@ -472,6 +509,12 @@ impl MemoryRelay {
         self.inner.lock().unwrap().max_results = Some(max);
     }
 
+    /// Cut the next `n` settled or whole reads short: one is answered by no relay, the
+    /// other by none to the end.
+    pub fn cut_short(&self, n: usize) {
+        self.inner.lock().unwrap().cuts = n;
+    }
+
     /// Subscriptions refused for the cap so far.
     pub fn refused_subscriptions(&self) -> usize {
         self.inner.lock().unwrap().refused_subs
@@ -480,8 +523,13 @@ impl MemoryRelay {
     /// Standing subscriptions currently open.
     pub fn open_subscriptions(&self) -> usize {
         let mut st = self.inner.lock().unwrap();
-        st.subs.retain(|(_, _, tx)| !tx.is_closed());
+        st.subs.retain(|sub| !sub.tx.is_closed());
         st.subs.len()
+    }
+
+    /// What each standing subscription open now asks for.
+    pub fn asked(&self) -> Vec<Vec<Filter>> {
+        self.inner.lock().unwrap().subs.iter().map(|sub| sub.filters.clone()).collect()
     }
 
     /// One-shot queries answered so far.
@@ -498,11 +546,11 @@ impl MemoryRelay {
     /// Store an event as if published, delivering it to subscriptions.
     pub fn inject(&self, event: Event) {
         let mut st = self.inner.lock().unwrap();
-        st.subs.retain(|(_, _, tx)| !tx.is_closed());
+        st.subs.retain(|sub| !sub.tx.is_closed());
         let served = st.serves(&event);
-        for (_, filters, tx) in &st.subs {
-            if served && filters.iter().any(|f| f.match_event(&event, MatchEventOptions::default())) {
-                let _ = tx.send(event.clone());
+        for sub in &mut st.subs {
+            if served && sub.filters.iter().any(|f| f.match_event(&event, MatchEventOptions::default())) {
+                sub.send(&event);
             }
         }
         st.events.push(event);
@@ -514,24 +562,28 @@ impl RelayLike for MemoryRelay {
     async fn query(&self, filters: Vec<Filter>) -> anyhow::Result<Vec<Event>> {
         let mut st = self.inner.lock().unwrap();
         st.queries += 1;
-        let mut out: Vec<Event> = Vec::new();
-        for f in &filters {
-            let mut matched: Vec<Event> =
-                st.events.iter().filter(|e| st.serves(e) && f.match_event(e, MatchEventOptions::default())).cloned().collect();
-            matched.sort_by_key(|e| std::cmp::Reverse(e.created_at));
-            if let Some(limit) = f.limit {
-                matched.truncate(limit);
-            }
-            if let Some(max) = st.max_results {
-                matched.truncate(max);
-            }
-            for e in matched {
-                if !out.iter().any(|o| o.id == e.id) {
-                    out.push(e);
-                }
-            }
+        Ok(st.stored(&filters))
+    }
+
+    async fn query_settled(&self, filters: Vec<Filter>) -> anyhow::Result<Read> {
+        let events = self.query(filters).await?;
+        let whole = !self.inner.lock().unwrap().cut_short();
+        Ok(Read { events: if whole { events } else { vec![] }, whole })
+    }
+
+    /// Paged reads aren't told apart: what the pages of one come to is all there is, or
+    /// for one cut short the newest half of that.
+    async fn query_all(&self, filter: Filter) -> anyhow::Result<Read> {
+        let mut st = self.inner.lock().unwrap();
+        st.queries += 1;
+        let cap = st.max_results.take();
+        let mut events = st.stored(&[filter]);
+        st.max_results = cap;
+        let whole = !st.cut_short();
+        if !whole {
+            events.truncate(events.len() / 2);
         }
-        Ok(newest_first(out))
+        Ok(Read { events, whole })
     }
 
     async fn publish(&self, event: &Event) -> anyhow::Result<()> {
@@ -545,36 +597,43 @@ impl RelayLike for MemoryRelay {
     fn subscribe(&self, filters: Vec<Filter>) -> Subscription {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut st = self.inner.lock().unwrap();
-        st.subs.retain(|(_, _, tx)| !tx.is_closed());
+        st.subs.retain(|sub| !sub.tx.is_closed());
         if st.max_subs.is_some_and(|max| st.subs.len() >= max) {
             st.refused_subs += 1;
             return Subscription::new(rx, ());
         }
-        // Stored events first, as a relay replays them before EOSE: newest
-        // first and, under a cap, only the newest of each filter's.
-        let mut backlog: Vec<&Event> = Vec::new();
-        for f in &filters {
-            let mut matched: Vec<&Event> = st.events.iter().filter(|e| st.serves(e) && f.match_event(e, MatchEventOptions::default())).collect();
-            matched.sort_by_key(|e| std::cmp::Reverse(e.created_at));
-            if let Some(max) = st.max_results {
-                matched.truncate(max);
-            }
-            for e in matched {
-                if !backlog.iter().any(|b| b.id == e.id) {
-                    backlog.push(e);
-                }
-            }
-        }
-        for e in backlog {
-            let _ = tx.send(e.clone());
-        }
+        // Stored events first, as a relay replays them before EOSE.
+        let stored = st.stored(&filters);
         let id = st.next_sub;
         st.next_sub += 1;
-        st.subs.push((id, filters, tx));
-        Subscription::new(rx, MemoryUnsubscribe { state: Arc::downgrade(&self.inner), id })
+        let mut sub = MemorySub { id, filters, tx, seen: Default::default() };
+        stored.iter().for_each(|event| sub.send(event));
+        st.subs.push(sub);
+        Subscription::new(rx, MemoryReq { state: Arc::downgrade(&self.inner), id })
     }
 
     fn register_auth_keys(&self, keys: Vec<Keys>) {
         self.inner.lock().unwrap().authed.extend(keys.iter().map(|k| k.public_key()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A relay can have each read of all it holds take as long as one may.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_read_does_not_keep_others_waiting_for_its_slot() {
+        let hub = Hub::with_query_limit(Keys::generate(), 1);
+        let started = tokio::time::Instant::now();
+        let long = hub.timed("long".into(), tokio::time::sleep(READ_TIMEOUT));
+        let quick = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            hub.timed("quick".into(), async {}).await.unwrap();
+            started.elapsed()
+        };
+        let (_, waited) = tokio::join!(long, quick);
+        assert!((QUERY_TIMEOUT..QUERY_TIMEOUT * 2).contains(&waited), "{waited:?}");
+        assert_eq!(hub.queries.available_permits(), 1);
     }
 }

@@ -8,6 +8,7 @@
 //! Keys are re-resolved from the invite on every boot (the bundle lives on
 //! relays).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Context;
@@ -223,35 +224,49 @@ async fn main() -> anyhow::Result<()> {
             tokio::spawn(async move { logged("concord -> discord", router.on_concord_chat(&chat, &link).await) });
         })
     };
+    let caught_up = Arc::new(AtomicBool::new(false));
     let on_cursor = {
-        let (store, cid) = (store.clone(), community.community_id.clone());
+        let (store, cid, caught_up) = (store.clone(), community.community_id.clone(), caught_up.clone());
         Arc::new(move |pk: String, at: u64| {
+            if !caught_up.load(Ordering::Relaxed) {
+                return;
+            }
             let (store, cid) = (store.clone(), cid.clone());
             tokio::spawn(async move { let _ = store.cursor_set(&cid, &pk, at).await; });
         }) as bridge::client::CursorHandler
     };
 
+    let cursor = store.cursor_get(&community.community_id, &channel).await?;
+    let live_from = now_ms() / 1000;
+    let current = Arc::new(std::sync::Mutex::new((channel.clone(), client.subscribe_channel(&channel, on_chat.clone(), Some(on_cursor.clone())))));
+
     // Bounded catch-up for messages missed while down (no cursor = fresh link,
-    // live-only on purpose). The mapping table dedupes anything mirrored.
-    let stream_pks: Vec<String> = bridge::client::channel_addresses(&channel).iter().map(|pk| pk.to_hex()).collect();
-    if let Some(cursor) = store.cursor_get(&community.community_id, &stream_pks).await? {
-        let (chats, newest) = client.backfill_channel(&channel, cursor.saturating_sub(60), 500).await?;
+    // live-only on purpose). The mapping table dedupes anything mirrored. Should
+    // it fail, live chat leaves the cursor alone, and the next boot goes on from it.
+    let catch_up = async {
+        let (chats, read_to) = match cursor {
+            Some(cursor) => client.backfill_channel(&channel, cursor.saturating_sub(60), 500).await?,
+            None => (vec![], Some(live_from)),
+        };
+        let chats = router.without_deleted(chats, &link);
         for chat in &chats {
             if let Err(error) = router.on_concord_chat(chat, &link).await {
                 tracing::warn!(rumor = %chat.rumor_id(), error = %format!("{error:#}"), "backfill mirror failed");
             }
         }
-        if let Some(newest) = newest {
-            for pk in &stream_pks {
-                let _ = store.cursor_set(&community.community_id, pk, newest).await;
-            }
-        }
         if !chats.is_empty() {
             tracing::info!(count = chats.len(), "backfilled wraps missed while down");
         }
+        if let Some(at) = read_to {
+            store.cursor_set(&community.community_id, &channel.current().key.pk_hex(), at).await?;
+            caught_up.store(true, Ordering::Relaxed);
+        }
+        anyhow::Ok(())
+    };
+    if let Err(error) = catch_up.await {
+        tracing::warn!(error = %format!("{error:#}"), "couldn't read what was said while the bridge was down");
     }
 
-    let current = Arc::new(std::sync::Mutex::new((channel.clone(), client.subscribe_channel(&channel, on_chat.clone(), Some(on_cursor.clone())))));
     // A rekey mints new stream keys; a REQ pinned to the old ones goes silent
     // while publishes (fresh channel lookup) keep working. Both a refold and a
     // newly taken key re-read the channel.

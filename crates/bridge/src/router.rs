@@ -16,10 +16,13 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use concord::community::ChannelView;
-use concord::emoji::{attachment_imetas, with_edited_emoji};
+use concord::edition::Citation;
+use concord::drawn::is_loose;
+use concord::emoji::edited_tags;
 use concord::guestbook::{OwnNickname, Picture, WantedPicture};
 use concord::judge::{FUTURE_HOLD_MS, Verdict, is_beyond_horizon, is_held_ahead};
 use concord::kinds;
+use concord::media::{self, Imeta};
 use concord::times::take_times;
 use nostr::prelude::Keys;
 use regex::Regex;
@@ -27,20 +30,18 @@ use regex::Regex;
 use crate::blossom::BlobPort;
 use crate::client::{ConcordClient, OpenedChat, SendChat, has_proxy_tag, now_ms, proxy_tag};
 use crate::gif::{ffmpeg_available, mp4_to_gif};
-use crate::imeta::{
-    attachment_filename, decrypt_blob, imeta_fields, is_supported_encryption, mime_from_url, parse_imeta_encryption, with_extension,
-};
+use crate::imeta::{attachment_filename, mime_from_url, with_extension};
 use crate::klipy::{GifResolver, klipy_item};
 use crate::markup::{
-    NativeEmoji, custom_emoji_tags, discord_emoji_url, draw_natively, escape_markdown, native_reaction, reaction_emoji, strip_attached_urls,
-    upgrade_gif_embed,
+    NativeEmoji, custom_emoji_tags, discord_emoji_url, draw_natively, escape_markdown, native_reaction, reaction_emoji, upgrade_gif_embed,
 };
 use crate::net::{Prober, SafeProber};
 use crate::profiles::{Profile, ProfileResolver, fallback_profile};
 use crate::auto_role::Admit;
 use crate::puppets::PuppetCache;
+use crate::recent::RecentIds;
 use crate::store::MappingStore;
-use crate::transform::{DISCORD_MAX_CHARS, concord_to_discord_naming, discord_to_concord, mentioned_pubkeys, split_capped, substituted_embed_media};
+use crate::transform::{DISCORD_MAX_CHARS, Named, concord_to_discord, discord_to_concord, mentioned_pubkeys, split_capped, substituted_embed_media};
 use crate::types::{
     ChannelLink, DiscordAttachmentIn, DiscordInboundMessage, DiscordMessageDelete, DiscordReaction, DiscordUserRef, EmbedIn,
     MessageMappingRow, Origin, ReactionMappingRow,
@@ -61,6 +62,9 @@ const ADMIT_WITHIN_MS: u64 = 10 * 60_000;
 /// Counting attempts rather than successes is the whole point: a cap on
 /// successes is no cap at all against URLs chosen to fail.
 const MAX_IMETA_DOWNLOADS: usize = 10;
+
+/// The places one file is asked for at: where its sender said it is, then where else.
+const MAX_IMETA_SOURCES: usize = 3;
 
 /// Total attachment bytes held in memory while assembling ONE inbound rumor.
 ///
@@ -88,8 +92,14 @@ const REMEMBERED_BYTES: usize = 1024 * 1024;
 /// touches it; shallow enough that a flood cannot grow the heap without bound.
 const MAX_QUEUED_CHATS: usize = 200;
 
+/// The most posts dated ahead that wait for their time at once.
+const MAX_AHEAD: usize = 100;
+
 /// Minimum gap between forwarded typing signals, per direction key.
 const TYPING_THROTTLE: Duration = Duration::from_secs(4);
+
+/// Deletions kept of what isn't mirrored, or not yet.
+const EARLY_MAX: usize = 1_000;
 
 /// The most chats held per channel, per author, and in bytes (CORD-03 §1's
 /// caps on held posts): those dated furthest from now go first.
@@ -156,8 +166,6 @@ pub struct WebhookMessage {
     pub username: String,
     pub avatar_url: Option<String>,
     pub content: String,
-    /// Embed descriptions.
-    pub embeds: Vec<String>,
     pub files: Vec<FileUpload>,
 }
 
@@ -183,6 +191,14 @@ pub trait WebhookSender: Send + Sync {
     fn server_emoji(&self, _link: &ChannelLink, _name: &str) -> Option<NativeEmoji> {
         None
     }
+    /// What the channel of this id is called, where that is known.
+    fn channel_name(&self, _id: &str) -> Option<String> {
+        None
+    }
+    /// What the server's role of this id is called, where that is known.
+    fn role_name(&self, _guild_id: &str, _id: &str) -> Option<String> {
+        None
+    }
 }
 
 /// What a mirrored message carried that an edit of it leaves out: an edit
@@ -195,13 +211,59 @@ struct Carried {
     tags: Vec<Vec<String>>,
     /// Links its text doesn't name, since what they lead to crossed as a file.
     files: Vec<String>,
+    /// Those of a Discord message's files whose link on Armada its text does name,
+    /// covered, and that.
+    covered: Vec<(String, String)>,
 }
 
 impl Carried {
     /// Bytes held, about: a short string costs more to keep than to spell.
     fn size(&self) -> usize {
-        self.tags.iter().flatten().chain(&self.files).map(|s| s.len() + 48).sum()
+        let covered = self.covered.iter().flat_map(|(was, is)| [was, is]);
+        self.tags.iter().flatten().chain(&self.files).chain(covered).map(|s| s.len() + 48).sum()
     }
+}
+
+/// One of a few places, given back when dropped.
+struct Place<'a>(&'a AtomicUsize);
+
+impl<'a> Place<'a> {
+    fn take(places: &'a AtomicUsize, most: usize) -> Option<Self> {
+        let place = Place(places);
+        (places.fetch_add(1, Ordering::SeqCst) < most).then_some(place)
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether `chat` is dated ahead, and so waits for its time before it is mirrored.
+pub fn waits(chat: &OpenedChat) -> bool {
+    is_held_ahead(chat.kind(), chat.ms, now_ms())
+}
+
+/// A deletion of what isn't mirrored: the rumor it names, by whom, and the authority they
+/// cite.
+struct Early {
+    target: String,
+    deleter: String,
+    citation: Option<Citation>,
+}
+
+impl Early {
+    /// What the deletion `chat` names, one by one.
+    fn of(chat: &OpenedChat) -> impl Iterator<Item = Early> {
+        let citation = Citation::from_tags(chat.tags());
+        deletes(chat).map(move |target| Early { target: target.to_owned(), deleter: chat.author().to_owned(), citation: citation.clone() })
+    }
+}
+
+/// The rumors a deletion names.
+fn deletes(chat: &OpenedChat) -> impl Iterator<Item = &str> {
+    chat.tags().iter().filter(|t| t.first().is_some_and(|n| n == "e") && t.get(1).is_some_and(|v| concord::is_hex64(v))).map(|t| t[1].as_str())
 }
 
 /// A Discord CDN link without its signature, which each payload renews.
@@ -219,6 +281,30 @@ const NAMED_MENTIONS_MAX: usize = 20;
 /// `text` on one line, as a Discord subtext line must be.
 fn one_line(text: &str) -> String {
     text.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect()
+}
+
+/// The links that a message's text on Discord goes without, those of what is
+/// `posted` with it, and the lines that stand for its `files` that aren't. Of
+/// those, an encrypted one's link is of no use there, and a covered one's would
+/// be shown with a preview, as its name would tell what is in it. No line has a
+/// backtick, which would end code begun in the text.
+fn without_files(content: &str, files: &[Imeta], posted: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut links = posted.to_vec();
+    let mut lines = Vec::new();
+    for file in files.iter().filter(|file| !posted.contains(&file.url)) {
+        if file.encryption.is_some() || file.spoiler {
+            let kind = file.mime.as_deref().and_then(|mime| mime.split('/').next()).filter(|kind| matches!(*kind, "image" | "video" | "audio"));
+            let name = file.name.as_deref().map(str::trim).filter(|name| !name.is_empty() && !file.spoiler).or(kind).unwrap_or("file");
+            lines.push(format!("📎 {} (couldn't be bridged)", one_line(&escape_markdown(&name.replace('`', "'")))));
+            links.push(file.url.clone());
+        } else if !content.contains(&file.url) {
+            lines.push(file.url.replace('`', "%60"));
+        }
+    }
+    let more = lines.len().saturating_sub(MAX_IMETA_DOWNLOADS);
+    lines.truncate(MAX_IMETA_DOWNLOADS);
+    lines.extend((more > 0).then(|| format!("📎 {more} more on Armada")));
+    (links, lines)
 }
 
 /// What identifies our own posts on Discord, for echo suppression. The webhook
@@ -271,10 +357,18 @@ pub struct BridgeRouter {
     /// Serialises inbound rumors; see [`BridgeRouter::on_concord_chat`].
     chat_queue: tokio::sync::Mutex<()>,
     queued: AtomicUsize,
+    /// How many posts dated ahead wait for their time.
+    ahead: AtomicUsize,
+    stopped: tokio::sync::watch::Sender<bool>,
     /// What Armada holds, judged again as things move.
     held: Mutex<Held>,
     /// What the newest mirrored messages carried, by rumor id, for their edits.
     carried: Mutex<VecDeque<(String, Carried)>>,
+    /// The newest deletions of what isn't mirrored: a relay may send one before its post,
+    /// and a held post may be deleted before it stands.
+    early: Mutex<VecDeque<Early>>,
+    /// The Discord messages deleted last, one of which may still be on its way to Armada.
+    gone: Mutex<RecentIds>,
 }
 
 /// Judge `router`'s held chats again whenever its client's reading of the
@@ -323,9 +417,23 @@ impl BridgeRouter {
             last_typing: Mutex::default(),
             chat_queue: tokio::sync::Mutex::new(()),
             queued: AtomicUsize::new(0),
+            ahead: AtomicUsize::new(0),
+            stopped: tokio::sync::watch::Sender::new(false),
             held: Mutex::default(),
             carried: Mutex::default(),
+            early: Mutex::default(),
+            gone: Mutex::new(RecentIds::new(EARLY_MAX)),
         }
+    }
+
+    /// No more messages are mirrored, not even one on its way: the bridge has stopped, and
+    /// one started again in its place mirrors what this one hasn't.
+    pub fn stop(&self) {
+        self.stopped.send_replace(true);
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stopped.borrow()
     }
 
     fn carried(&self, rumor_id: &str) -> Carried {
@@ -341,7 +449,7 @@ impl BridgeRouter {
         now.tags.retain(|t| t.first().is_some_and(|n| n == "emoji" || n == "imeta"));
         let mut carried = self.carried.lock().unwrap_or_else(|e| e.into_inner());
         carried.retain(|(id, _)| id != rumor_id);
-        if now.tags.is_empty() && now.files.is_empty() {
+        if now.size() == 0 {
             return;
         }
         carried.push_back((rumor_id.to_owned(), now));
@@ -396,7 +504,7 @@ impl BridgeRouter {
         let pk = keys.public_key().to_hex();
         let nick = concord::guestbook::nickname_from(&author.display);
         let avatar = self.puppet_avatar(author).await;
-        let ox = avatar.as_ref().map(|(image, _)| concord::media::sha256_hex(image));
+        let ox = avatar.as_ref().map(|(image, _)| media::sha256_hex(image));
         let wanted = match (&author.avatar_url, &ox) {
             (None, _) => WantedPicture::None,
             (Some(_), Some(ox)) => WantedPicture::Image(ox),
@@ -433,6 +541,18 @@ impl BridgeRouter {
         Ok(())
     }
 
+    /// Name the puppet of a message's author. One read back from Discord's history has
+    /// their account's name and avatar, not those they go by on the server: it names only
+    /// whom nothing names yet.
+    async fn name_author(&self, msg: &DiscordInboundMessage, keys: &Keys) {
+        if msg.timestamp_ms.is_some() && self.client.nickname(&keys.public_key().to_hex()).is_some() {
+            return;
+        }
+        if let Err(error) = self.sync_puppet_nickname(&msg.author, keys).await {
+            tracing::warn!(user = %msg.author.id, error = %format!("{error:#}"), "puppet Nickname publish failed");
+        }
+    }
+
     /// The puppet's Discord avatar as an image for its picture: `None` with no
     /// Blossom to put it on, or when it won't fetch as a small image.
     async fn puppet_avatar(&self, author: &DiscordUserRef) -> Option<(Vec<u8>, String)> {
@@ -455,9 +575,9 @@ impl BridgeRouter {
     /// Nickname's picture (CORD-04 §10).
     async fn upload_picture(&self, image: &[u8], mime: &str, author: &Keys) -> anyhow::Result<Picture> {
         let blobs = self.options.blobs.as_ref().ok_or_else(|| anyhow::anyhow!("no Blossom server"))?;
-        let (ciphertext, key) = concord::media::encrypt(image);
+        let (ciphertext, key) = media::encrypt(image);
         let uploaded = blobs.upload(&ciphertext, mime, author).await?;
-        let (x, ox) = (concord::media::sha256_hex(&ciphertext), concord::media::sha256_hex(image));
+        let (x, ox) = (media::sha256_hex(&ciphertext), media::sha256_hex(image));
         Ok(Picture::new(&with_extension(&uploaded.url, mime), mime, &x, &ox, &key, &[]))
     }
 
@@ -599,9 +719,7 @@ impl BridgeRouter {
             // them among the members awaiting approval.
             if refused.awaiting || admitted.is_some() {
                 self.publish_puppet_join(&msg.author.id, &puppet.keys, None).await;
-                if let Err(error) = self.sync_puppet_nickname(&msg.author, &puppet.keys).await {
-                    tracing::warn!(user = %msg.author.id, error = %format!("{error:#}"), "puppet Nickname publish failed");
-                }
+                self.name_author(&msg, &puppet.keys).await;
             }
             self.notice_refusal(link, &refused).await;
             return Ok(None);
@@ -617,18 +735,19 @@ impl BridgeRouter {
         };
         self.tag_embed_media(&source, &mut tags);
         let attachments = self.rehost_attachments(&source, &puppet.keys, &mut tags).await;
-        let rehosted = source.attachments.iter().zip(&attachments).filter(|(was, now)| was.url != now.url);
-        let files = rehosted.map(|(was, _)| unsigned(&was.url).to_owned()).collect();
-        let (content, times) = take_times(&discord_to_concord(&DiscordInboundMessage { attachments, ..source }));
+        let mut carried = Carried::default();
+        for (was, now) in source.attachments.iter().zip(&attachments).filter(|(was, now)| was.url != now.url) {
+            let was = unsigned(&was.url).to_owned();
+            if now.covered { carried.covered.push((was, now.url.clone())) } else { carried.files.push(was) }
+        }
+        let (content, times) = self.armada_text(&DiscordInboundMessage { attachments, ..source });
         if content.is_empty() {
             return Ok(None);
         }
         tags.extend(times);
 
         self.publish_puppet_join(&msg.author.id, &puppet.keys, msg.timestamp_ms).await;
-        if let Err(error) = self.sync_puppet_nickname(&msg.author, &puppet.keys).await {
-            tracing::warn!(user = %msg.author.id, error = %format!("{error:#}"), "puppet Nickname publish failed");
-        }
+        self.name_author(&msg, &puppet.keys).await;
         if let Some(reference) = &msg.referenced_message_id {
             // NIP-C7 inline quote-reply naming the mapped rumor and its author.
             // An unmapped reference (pre-bridge history) degrades to a bare message.
@@ -641,6 +760,10 @@ impl BridgeRouter {
             }
         }
 
+        // Its files may have taken a while.
+        if self.is_gone(&msg.id) || self.is_stopped() {
+            return Ok(None);
+        }
         let send = SendChat { content, author: &puppet.keys, kind: kinds::MESSAGE, tags, ms: msg.timestamp_ms };
         let (rumor, _) = self.client.send_chat(&channel, send).await?;
         self.store
@@ -655,8 +778,25 @@ impl BridgeRouter {
                 part_index: 0,
             })
             .await?;
-        self.remember(&rumor.id, Carried { tags: vec![], files });
+        self.remember(&rumor.id, carried);
+        // Deleted since: its deletion found nothing to take back.
+        if self.is_gone(&msg.id) {
+            let DiscordInboundMessage { id, channel_id, guild_id, .. } = msg;
+            self.on_discord_delete(&DiscordMessageDelete { id, channel_id, guild_id }, link).await?;
+        }
         Ok(Some(rumor.id))
+    }
+
+    /// What a Discord message says on Armada, and the tags of the times in it.
+    fn armada_text(&self, msg: &DiscordInboundMessage) -> (String, Vec<Vec<String>>) {
+        take_times(&discord_to_concord(msg, |named| match named {
+            Named::Channel(id) => self.webhooks.channel_name(id),
+            Named::Role(id) => self.webhooks.role_name(&msg.guild_id, id),
+        }))
+    }
+
+    fn is_gone(&self, discord_message_id: &str) -> bool {
+        self.gone.lock().unwrap_or_else(|e| e.into_inner()).contains(discord_message_id)
     }
 
     /// Discord MESSAGE_DELETE -> kind 5 from the original author's puppet.
@@ -666,6 +806,8 @@ impl BridgeRouter {
         if !link.enabled {
             return Ok(None);
         }
+        // Before it is looked up: a post on its way is recorded, then looked up here.
+        self.gone.lock().unwrap_or_else(|e| e.into_inner()).insert(&del.id);
         let Some(row) = self.store.by_discord_id(&del.id).await?.into_iter().next() else { return Ok(None) };
         if row.origin != Origin::Discord {
             return Ok(None);
@@ -693,12 +835,18 @@ impl BridgeRouter {
         }
         let Some(channel) = self.channel(link) else { return Ok(None) };
         // A file rehosted with the message still shows below an edit's text, by
-        // the message's own `imeta`: named in the text too, it'd show twice. Any
-        // other has only its link.
-        let files = self.carried(&row.concord_rumor_id).files;
-        let (rehosted, linked): (Vec<_>, Vec<_>) = msg.attachments.iter().cloned().partition(|a| files.iter().any(|f| f == unsigned(&a.url)));
-        let (content, times) = take_times(&discord_to_concord(&DiscordInboundMessage { attachments: linked, ..msg.clone() }));
-        if content.is_empty() && rehosted.is_empty() {
+        // the message's own `imeta`: named in the text too, it'd show twice. But one
+        // that only the text covers is named in it, and any other has only its link.
+        let Carried { files, covered, .. } = self.carried(&row.concord_rumor_id);
+        let mut attachments = msg.attachments.clone();
+        attachments.retain(|a| !files.iter().any(|f| f == unsigned(&a.url)));
+        for a in &mut attachments {
+            if let Some((_, now)) = covered.iter().find(|(was, _)| was == unsigned(&a.url)) {
+                a.url = now.clone();
+            }
+        }
+        let (content, times) = self.armada_text(&DiscordInboundMessage { attachments, ..msg.clone() });
+        if content.is_empty() && msg.attachments.is_empty() {
             return Ok(None);
         }
         let puppet = self.puppets.get(&row.author_ref)?;
@@ -816,27 +964,27 @@ impl BridgeRouter {
             return Ok(vec![]);
         }
         if is_held_ahead(chat.kind(), chat.ms, now) {
-            tokio::time::sleep(Duration::from_millis(chat.ms - FUTURE_HOLD_MS - now)).await;
+            let Some(_place) = Place::take(&self.ahead, MAX_AHEAD) else { return Ok(vec![]) };
+            let mut stopped = self.stopped.subscribe();
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(chat.ms - FUTURE_HOLD_MS - now)) => {}
+                _ = stopped.wait_for(|stopped| *stopped) => {}
+            }
         }
-        if self.queued.fetch_add(1, Ordering::SeqCst) >= MAX_QUEUED_CHATS {
-            self.queued.fetch_sub(1, Ordering::SeqCst);
+        let Some(_place) = Place::take(&self.queued, MAX_QUEUED_CHATS) else {
             tracing::warn!(
                 rumor = %&chat.rumor_id()[..8],
                 channel = %link.discord_channel_id,
                 "dropping inbound rumor: the channel's queue is full",
             );
             return Ok(vec![]);
-        }
-        let result = {
-            let _turn = self.chat_queue.lock().await;
-            self.dispatch_concord_chat(chat, link).await
         };
-        self.queued.fetch_sub(1, Ordering::SeqCst);
-        result
+        let _turn = self.chat_queue.lock().await;
+        self.dispatch_concord_chat(chat, link).await
     }
 
     async fn dispatch_concord_chat(&self, chat: &OpenedChat, link: &ChannelLink) -> anyhow::Result<Vec<String>> {
-        if !link.enabled {
+        if !link.enabled || self.is_stopped() {
             return Ok(vec![]);
         }
         // Layers 1 and 2: bridge-originated or already-bridged rumors never
@@ -892,15 +1040,20 @@ impl BridgeRouter {
             kinds::MESSAGE | kinds::COMMENT => {}
             _ => return Ok(vec![]),
         }
-        if !self.store.by_rumor_id(chat.rumor_id()).await?.is_empty() {
+        if !self.store.by_rumor_id(chat.rumor_id()).await?.is_empty() || self.deleted_early(chat, link) {
             return Ok(vec![]);
         }
 
         let profile = self.author_profile(author).await;
-        let (files, urls) = self.files_from_imeta(chat).await;
+        let (files, urls) = self.fetch_files(&media::files(chat.content(), chat.tags())).await;
         let mut text = self.discord_text(link, chat.content(), chat.tags(), &urls).await;
         if let Some(line) = self.reply_line(chat, link).await? {
             text = if text.is_empty() { line } else { format!("{line}\n{text}") };
+        }
+        // Its files may have taken a while. Once begun it is finished: with a row, it counts
+        // as mirrored.
+        if (text.is_empty() && files.is_empty()) || self.is_stopped() {
+            return Ok(vec![]);
         }
         // Inbound length is bounded only by what NIP-44 can carry (~64 KB), and
         // an emoji drawn is longer than its name: uncapped, one publish by one
@@ -908,7 +1061,7 @@ impl BridgeRouter {
         let parts = split_capped(&text, DISCORD_MAX_CHARS, MAX_DISCORD_PARTS);
         // Before the first send: an edit of a message that got only partly
         // through still needs it.
-        self.remember(chat.rumor_id(), Carried { tags: chat.tags().to_vec(), files: urls });
+        self.remember(chat.rumor_id(), Carried { tags: chat.tags().to_vec(), files: urls, covered: vec![] });
         let mut files = Some(files);
         let mut ids = Vec::new();
         for (index, part) in parts.into_iter().enumerate() {
@@ -916,7 +1069,6 @@ impl BridgeRouter {
                 username: profile.name.clone(),
                 avatar_url: profile.avatar_url.clone(),
                 content: part,
-                embeds: vec![],
                 files: files.take().unwrap_or_default(),
             };
             let discord_message_id = self.webhooks.send(link, message).await?;
@@ -938,11 +1090,14 @@ impl BridgeRouter {
     }
 
     /// An Armada message's text as Discord shows it: times and emoji drawn as
-    /// Discord's own, no link to a file posted with it, and mentions by name.
-    async fn discord_text(&self, link: &ChannelLink, content: &str, tags: &[Vec<String>], files: &[String]) -> String {
-        let text = strip_attached_urls(&draw_natively(content, tags, |name| self.webhooks.server_emoji(link, name)), files);
+    /// Discord's own, spoilers hidden, mentions by name, and no link to a file
+    /// `posted` with it.
+    async fn discord_text(&self, link: &ChannelLink, content: &str, tags: &[Vec<String>], posted: &[String]) -> String {
+        let drawn = draw_natively(content, tags, |name| self.webhooks.server_emoji(link, name));
+        let (links, lines) = without_files(content, &media::files(content, tags), posted);
         let names = self.discord_names(content).await;
-        concord_to_discord_naming(&text, |pk| names.get(pk).cloned())
+        let text = concord_to_discord(&drawn, &links, is_loose(content, tags), |pk| names.get(pk).cloned());
+        std::iter::once(text).filter(|text| !text.is_empty()).chain(lines).collect::<Vec<_>>().join("\n")
     }
 
     /// Kind 5 -> remove every mapped Discord part. Honored for the rumor's own
@@ -951,9 +1106,8 @@ impl BridgeRouter {
     /// Grant (CORD-03 §3). Without the outrank a moderator could erase an
     /// admin's message from Discord while it still stands on Armada.
     async fn on_concord_delete(&self, chat: &OpenedChat, link: &ChannelLink) -> anyhow::Result<()> {
-        let targets: Vec<&str> =
-            chat.tags().iter().filter(|t| t.first().is_some_and(|n| n == "e") && t.get(1).is_some_and(|v| !v.is_empty())).map(|t| t[1].as_str()).collect();
-        for target in targets {
+        for early in Early::of(chat) {
+            let target = &early.target;
             // A kind 7 tombstone: un-react on Discord once the last mirrored
             // reaction with that emoji is gone (many reactors collapse into one
             // bot reaction).
@@ -972,7 +1126,14 @@ impl BridgeRouter {
                 continue;
             }
             let rows = self.store.by_rumor_id(target).await?;
-            let Some(first) = rows.first() else { continue };
+            let Some(first) = rows.first() else {
+                let mut kept = self.early.lock().unwrap_or_else(|e| e.into_inner());
+                kept.push_back(early);
+                if kept.len() > EARLY_MAX {
+                    kept.pop_front();
+                }
+                continue;
+            };
             let own = first.origin == Origin::Concord && first.author_ref == chat.author();
             if !own && !self.may_hide(chat, first.origin, &first.author_ref, link)? {
                 continue;
@@ -994,13 +1155,40 @@ impl BridgeRouter {
             Origin::Concord => author_ref.to_owned(),
             Origin::Discord => self.puppets.get(author_ref)?.pk,
         };
-        Ok(self.client.may_hide(chat.author(), &author, &link.concord_channel_id_hex, &chat.rumor))
+        Ok(self.client.may_hide(chat.author(), &author, &link.concord_channel_id_hex, Citation::from_tags(chat.tags()).as_ref()))
+    }
+
+    /// Whether `chat` was deleted before it came, by its author or a moderator.
+    fn deleted_early(&self, chat: &OpenedChat, link: &ChannelLink) -> bool {
+        let early = self.early.lock().unwrap_or_else(|e| e.into_inner());
+        early.iter().filter(|early| early.target == chat.rumor_id()).any(|early| self.takes_back(early, chat, link))
+    }
+
+    /// Whether `deletion`, which names `chat`, is by one who may have it gone.
+    fn takes_back(&self, deletion: &Early, chat: &OpenedChat, link: &ChannelLink) -> bool {
+        let Early { deleter, citation, .. } = deletion;
+        deleter == chat.author() || self.client.may_hide(deleter, chat.author(), &link.concord_channel_id_hex, citation.as_ref())
+    }
+
+    /// A stretch of history without what it goes on to delete, which would be public again
+    /// until its deletion's turn came.
+    pub fn without_deleted(&self, mut chats: Vec<OpenedChat>, link: &ChannelLink) -> Vec<OpenedChat> {
+        let now = now_ms();
+        let counts = |chat: &&OpenedChat| {
+            chat.kind() == kinds::DELETE && !is_beyond_horizon(chat.ms, now) && !self.client.is_banned(chat.author()) && self.client.judge(chat) != Verdict::Held
+        };
+        let mut deletions: HashMap<String, Vec<Early>> = HashMap::new();
+        for deletion in chats.iter().filter(counts).flat_map(Early::of) {
+            deletions.entry(deletion.target.clone()).or_default().push(deletion);
+        }
+        chats.retain(|chat| !deletions.get(chat.rumor_id()).is_some_and(|of| of.iter().any(|deletion| self.takes_back(deletion, chat, link))));
+        chats
     }
 
     /// Kind 7 -> bot reaction on the mapped Discord message.
     async fn on_concord_reaction(&self, chat: &OpenedChat, link: &ChannelLink) -> anyhow::Result<()> {
-        if self.store.reaction_by_rumor_id(chat.rumor_id()).await?.is_some() {
-            return Ok(()); // relay echo
+        if self.store.reaction_by_rumor_id(chat.rumor_id()).await?.is_some() || self.deleted_early(chat, link) {
+            return Ok(()); // relay echo, or taken back
         }
         let Some(target) = first_tag_value(chat.tags(), "e") else { return Ok(()) };
         // Unicode maps directly; an Armada custom emoji only onto one Discord has.
@@ -1035,10 +1223,8 @@ impl BridgeRouter {
             return Ok(());
         }
         let mut carried = self.carried(target);
-        carried.tags = with_edited_emoji(&carried.tags, chat.tags(), chat.content());
+        carried.tags = edited_tags(&carried.tags, chat.tags(), chat.content());
         self.remember(target, carried.clone());
-        // Times count the edited text's characters, so only the edit's own mark it.
-        carried.tags.extend(chat.tags().iter().filter(|t| t.first().is_some_and(|n| n == "time")).cloned());
         let mut text = self.discord_text(link, chat.content(), &carried.tags, &carried.files).await;
         // A reply keeps the line naming what it answers: an edit's tags don't say.
         if let Ok(Some(shown)) = self.webhooks.content(link, &first.discord_message_id).await
@@ -1048,7 +1234,9 @@ impl BridgeRouter {
         }
         let parts = split_capped(&text, DISCORD_MAX_CHARS, MAX_DISCORD_PARTS);
         for (i, row) in rows.iter().enumerate() {
-            let content = parts.get(i).map(String::as_str).unwrap_or("*(removed by edit)*");
+            // Discord takes a message without text only for its files.
+            let has_files = i == 0 && !carried.files.is_empty();
+            let content = parts.get(i).filter(|part| has_files || !part.is_empty()).map(String::as_str).unwrap_or("*(removed by edit)*");
             if let Err(error) = self.webhooks.edit(link, &row.discord_message_id, content).await {
                 tracing::warn!(message = %row.discord_message_id, error = %format!("{error:#}"), "discord edit failed");
             }
@@ -1250,31 +1438,32 @@ impl BridgeRouter {
                 // decides whether the far side renders the image or a download
                 // card. The CDN filename is the better witness in that case.
                 let kind = if mime == "application/octet-stream" { mime_from_url(&attachment.url).map(str::to_owned).unwrap_or(mime) } else { mime };
-                let ox = concord::media::sha256_hex(&data);
-                let (ciphertext, key) = concord::media::encrypt(&data);
+                let ox = media::sha256_hex(&data);
+                let (ciphertext, key) = media::encrypt(&data);
                 let uploaded = blobs.upload(&ciphertext, &kind, author).await?;
                 // Content-addressed URLs arrive extension-less unless the server
                 // chose one; BUD-01 serves the same blob either way, and the
                 // extension is what Discord's unfurl and Armada's sniffing read.
-                anyhow::Ok((with_extension(&uploaded.url, &kind), kind, uploaded.sha256, ciphertext.len(), key, ox))
+                // `x` and `size` describe the stored ciphertext, `m` and `ox`
+                // the plaintext, as Armada writes them.
+                anyhow::Ok(Imeta {
+                    url: with_extension(&uploaded.url, &kind),
+                    mime: Some(kind),
+                    name: attachment.filename.clone(),
+                    spoiler: attachment.covered,
+                    x: Some(uploaded.sha256),
+                    ox: Some(ox),
+                    size: Some(ciphertext.len() as u64),
+                    encryption: Some(key),
+                    ..Default::default()
+                })
             };
             match rehosted.await {
-                Ok((url, kind, sha256, size, key, ox)) => {
-                    // `x` and `size` describe the stored ciphertext, `m` and `ox`
-                    // the plaintext, as Armada writes them.
-                    let mut imeta = vec!["imeta".into(), format!("url {url}"), format!("m {kind}"), format!("x {sha256}"), format!("size {size}")];
-                    // The original filename, so the far side can name a download.
-                    if let Some(name) = &attachment.filename {
-                        imeta.push(format!("name {name}"));
-                    }
-                    imeta.extend([
-                        "encryption-algorithm aes-gcm".to_owned(),
-                        format!("decryption-key {}", hex::encode(key.key)),
-                        format!("decryption-nonce {}", hex::encode(key.nonce)),
-                        format!("ox {ox}"),
-                    ]);
-                    tags.push(imeta);
-                    out.push(DiscordAttachmentIn { url, filename: attachment.filename.clone() });
+                Ok(file) => {
+                    tags.push(file.to_tag());
+                    // Its tag covers some kinds, and any other only the text.
+                    let covered = attachment.covered && !file.covers_itself();
+                    out.push(DiscordAttachmentIn { url: file.url, covered, ..attachment.clone() });
                 }
                 Err(error) => {
                     tracing::warn!(url = %attachment.url, error = %format!("{error:#}"), "blossom rehost failed");
@@ -1285,18 +1474,16 @@ impl BridgeRouter {
         out
     }
 
-    /// NIP-92 imeta tags -> downloaded webhook file uploads, plus the URLs that
-    /// became files (so they can leave the text).
+    /// A message's files, downloaded to post with it, plus the URLs they were
+    /// at (so those can leave the text).
     ///
-    /// Every attachment sent from a Concord community is client-encrypted, and
-    /// this read once looked only at `url` and `size` — so the bytes handed to
-    /// Discord were AES-GCM ciphertext, named after a content-addressed URL with
-    /// no extension. `imeta` supplies the key material the tag carries, and the
-    /// name comes from `m`, the only thing that knows the plaintext type.
-    async fn files_from_imeta(&self, chat: &OpenedChat) -> (Vec<FileUpload>, Vec<String>) {
-        let mut files = Vec::new();
+    /// Every attachment sent from a Concord community is client-encrypted: what
+    /// is at its URL is ciphertext, whose `imeta` has the key, and its type too,
+    /// which nothing else knows and Discord takes from the file's name.
+    async fn fetch_files(&self, files: &[Imeta]) -> (Vec<FileUpload>, Vec<String>) {
+        let mut fetched = Vec::new();
         let mut urls = Vec::new();
-        let Some(blobs) = &self.options.blobs else { return (files, urls) };
+        let Some(blobs) = &self.options.blobs else { return (fetched, urls) };
         // ATTEMPTS, not successes: a download that 404s or never answers leaves
         // a success count untouched, so a rumor of a few thousand dead imeta
         // tags would still make a few thousand sequential outbound requests.
@@ -1305,59 +1492,46 @@ impl BridgeRouter {
         // is retained until the whole rumor is sent, so this is the bound that
         // keeps the process alive.
         let mut held = 0usize;
-        for tag in attachment_imetas(chat.tags()) {
-            if attempted >= MAX_IMETA_DOWNLOADS {
-                break;
-            }
-            let remaining = MAX_IMETA_TOTAL_BYTES.saturating_sub(held);
-            if remaining == 0 {
-                break;
-            }
-            let fields = imeta_fields(tag);
-            let Some(url) = fields.get("url").filter(|u| !u.is_empty()) else { continue };
-            let encryption = parse_imeta_encryption(&fields);
-            // Encrypted with something we cannot apply: fail closed the way
-            // Armada does and leave the URL in the text. Uploading the blob
-            // anyway is exactly the bug — Discord would attach ciphertext under
-            // the sender's name, and nothing downstream would say why.
-            if encryption.is_some() && !is_supported_encryption(encryption.as_ref()) {
-                tracing::warn!(%url, "imeta uses encryption we cannot apply");
-                continue;
-            }
+        'files: for file in files {
             // Advisory only: `size` is whatever the sender wrote, and absent on
             // a tag built to evade this. The byte counter in safe_fetch is the
             // real bound; this just avoids a download that admits it is too big.
-            let cap = MAX_BLOB_BYTES.min(remaining);
-            if fields.get("size").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0) > cap {
+            let cap = MAX_BLOB_BYTES.min(MAX_IMETA_TOTAL_BYTES.saturating_sub(held));
+            if cap == 0 {
+                break;
+            }
+            if file.size.unwrap_or(0) > cap as u64 {
                 continue;
             }
-            attempted += 1;
-            let fetched = async {
-                let (data, mime) = blobs.download(url, cap).await?;
-                let plaintext = match &encryption {
-                    Some(enc) => decrypt_blob(&data, enc)?,
-                    None => data,
-                };
-                anyhow::Ok((plaintext, mime))
-            };
-            match fetched.await {
-                Ok((data, served)) => {
-                    // `m` wins over the served type: on an encrypted attachment
-                    // the response describes the CIPHERTEXT.
-                    let kind = fields
-                        .get("m")
-                        .filter(|m| !m.is_empty())
-                        .cloned()
-                        .or_else(|| mime_from_url(url).map(str::to_owned))
-                        .unwrap_or(served);
-                    held += data.len();
-                    files.push(FileUpload { name: attachment_filename(url, &kind, fields.get("name").map(String::as_str)), data });
-                    urls.push(url.clone());
+            if !file.can_open() {
+                tracing::warn!(url = %file.url, "imeta uses encryption we cannot apply");
+                continue;
+            }
+            for url in file.sources().take(MAX_IMETA_SOURCES) {
+                if attempted >= MAX_IMETA_DOWNLOADS {
+                    break 'files;
                 }
-                Err(error) => tracing::warn!(%url, error = %format!("{error:#}"), "imeta download failed"),
+                attempted += 1;
+                let opened = async {
+                    let (blob, served) = blobs.download(url, cap).await?;
+                    let data = file.open(blob).ok_or_else(|| anyhow::anyhow!("it doesn't open, or isn't what its sender uploaded"))?;
+                    anyhow::Ok((data, served))
+                };
+                match opened.await {
+                    Ok((data, served)) => {
+                        // `m` wins over the served type: on an encrypted attachment
+                        // the response describes the CIPHERTEXT.
+                        let mime = file.mime.clone().filter(|m| !m.is_empty()).or_else(|| mime_from_url(url).map(str::to_owned)).unwrap_or(served);
+                        held += data.len();
+                        fetched.push(FileUpload { name: attachment_filename(file, &mime), data });
+                        urls.push(file.url.clone());
+                        break;
+                    }
+                    Err(error) => tracing::warn!(%url, error = %format!("{error:#}"), "imeta download failed"),
+                }
             }
         }
-        (files, urls)
+        (fetched, urls)
     }
 }
 
