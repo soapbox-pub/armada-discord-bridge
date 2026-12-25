@@ -1549,15 +1549,21 @@ impl Importer {
                 continue;
             }
             let scope = c.channel_id_hex.clone().context("selected channel has no id")?;
+            // A synced channel reads its Category's overwrites and none of its own
+            // (CORD-04 §8), the one that lets a bridge into a Private Channel included.
+            // So a Private one that is bridged takes the Category's as its own, as a
+            // Discord channel does once a member is added to it.
+            let apart = c.synced && c.is_private() && c.bridge && c.bridgeable;
             if c.overwrites_published_at.is_none() {
-                for o in c.overwrites.clone() {
+                let category = plan.categories.iter().find(|k| apart && Some(&k.discord_id) == c.category_discord_id.as_ref());
+                for o in category.map_or(&c.overwrites, |k| &k.overwrites).clone() {
                     self.publish_overwrite(relays, &control, op, &op_v1, community, plan, &scope, &o).await?;
                 }
                 plan.channels[i].overwrites_published_at = Some(now_ms());
                 self.save_plan(import_id, plan).await?;
             }
             let c = &plan.channels[i];
-            if c.synced && c.sync_published_at.is_none() {
+            if c.synced && !apart && c.sync_published_at.is_none() {
                 if let Some(category) = self.category_id_of(plan, c) {
                     let id = hex32(&scope).context("channel id")?;
                     let e = edition(concord::roster::VSK_SYNC, &concord::derive::sync_locator(&cid, &id), concord::roster::sync_to_json(&scope, Some(&category)))?;
@@ -2196,6 +2202,8 @@ impl Importer {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use bridge::client::ConcordClient;
     use bridge::relays::MemoryRelay;
@@ -2215,24 +2223,37 @@ mod tests {
         Some(pool)
     }
 
-    /// Provisions bridges the way the manager does, without starting anything.
+    /// Provisions bridges the way the manager does, all with one bot, and starts one only as
+    /// far as reading its channel with the keys that bot was handed.
     struct FakeHost {
         pool: Pool,
+        relay: MemoryRelay,
+        bot: Keys,
+    }
+
+    impl FakeHost {
+        fn new(pool: &Pool, relay: &MemoryRelay) -> Arc<FakeHost> {
+            Arc::new(FakeHost { pool: pool.clone(), relay: relay.clone(), bot: Keys::generate() })
+        }
     }
 
     #[async_trait]
     impl BridgeHost for FakeHost {
         async fn provision_imported(&self, row: &BridgeRow, _own_bot: bool) -> anyhow::Result<BridgeRow> {
-            let pk = Keys::generate().public_key().to_hex();
             self.pool
                 .get()
                 .await?
-                .execute("UPDATE bridges SET status = 'active', primary_pk = $2 WHERE bridge_id = ($1::text)::uuid", &[&row.bridge_id, &pk])
+                .execute("UPDATE bridges SET status = 'active', primary_pk = $2 WHERE bridge_id = ($1::text)::uuid", &[&row.bridge_id, &self.bot.public_key().to_hex()])
                 .await?;
             Ok(crate::manager::bridge_by_id(&self.pool, &row.bridge_id).await?.unwrap())
         }
-        async fn start_imported(&self, _: &BridgeRow) -> anyhow::Result<()> {
-            Ok(())
+        async fn start_imported(&self, row: &BridgeRow) -> anyhow::Result<()> {
+            let invite = unseal(SEAL_KEY, row.invite_url_sealed.as_deref().unwrap())?;
+            let joined = bridge::client::resolve_invite(&invite, &self.relay).await?.membership;
+            let client = ConcordClient::new(joined.clone(), Arc::new(self.relay.clone()), self.bot.clone());
+            let folded = client.sync_control().await?;
+            client.set_community(bridge::key_intake::intake_access_keys(&self.relay, &self.bot, &joined, &folded).await.community);
+            client.channel(row.concord_channel_id.as_deref().unwrap()).map(drop).context("concord channel not found")
         }
         async fn resync_for(&self, _: &str) -> anyhow::Result<()> {
             Ok(())
@@ -2318,7 +2339,7 @@ mod tests {
             publish_retry: Duration::from_millis(5),
             blobs: Arc::new(NoBlobs),
         };
-        let importer = Importer::new(pool.clone(), env, Arc::new(FakeHost { pool: pool.clone() }), io);
+        let importer = Importer::new(pool.clone(), env, FakeHost::new(&pool, &relay), io);
 
         let p = guild_id.clone();
         let plan = build_import_plan(&snapshot(&guild_id, &p));
@@ -2636,7 +2657,7 @@ mod tests {
             publish_retry: Duration::from_millis(5),
             blobs: Arc::new(NoBlobs),
         };
-        let importer = Importer::new(pool.clone(), env, Arc::new(FakeHost { pool: pool.clone() }), io);
+        let importer = Importer::new(pool.clone(), env, FakeHost::new(&pool, &relay), io);
         let plan = build_import_plan(&snapshot(&guild_id, &guild_id));
         let import_id: String = pool
             .get()
@@ -2764,7 +2785,7 @@ mod tests {
             publish_retry: Duration::from_millis(5),
             blobs: Arc::new(NoBlobs),
         };
-        let importer = Importer::new(pool.clone(), env, Arc::new(FakeHost { pool: pool.clone() }), io);
+        let importer = Importer::new(pool.clone(), env, FakeHost::new(&pool, &MemoryRelay::new()), io);
         let mut plan = build_import_plan(&snapshot(&guild_id, &guild_id));
         let channel = format!("{guild_id}21");
         let import_id: String = pool
@@ -2797,6 +2818,145 @@ mod tests {
         assert_eq!(read(&importer).await, (Some(0), None));
 
         pool.get().await.unwrap().execute("DELETE FROM imports WHERE import_id = ($1::text)::uuid", &[&import_id]).await.unwrap();
+    }
+
+    /// A server whose Staff category only Mods see, and which its channels follow.
+    fn staffed(guild_id: &str) -> crate::discord_rest::GuildSnapshot {
+        let staff = json!([{ "id": guild_id, "type": 0, "allow": "0", "deny": "1024" }, { "id": "11", "type": 0, "allow": "3072", "deny": "0" }]);
+        let in_staff = |n: u32, name: &str| json!({ "id": format!("{guild_id}{n}"), "name": name, "type": 0, "position": n, "parent_id": format!("{guild_id}20"), "permission_overwrites": staff });
+        serde_json::from_value(json!({
+            "guild": {
+                "id": guild_id, "name": "Staffed", "icon": null, "approximate_member_count": 12,
+                "roles": [
+                    { "id": guild_id, "name": "@everyone", "permissions": "68673", "color": 0, "hoist": false, "position": 0, "managed": false },
+                    { "id": "11", "name": "Mods", "permissions": "8192", "color": 255, "hoist": true, "position": 2, "managed": false, "mentionable": true },
+                ],
+                "emojis": [],
+            },
+            "channels": [
+                { "id": format!("{guild_id}20"), "name": "Staff", "type": 4, "position": 0, "permission_overwrites": staff },
+                in_staff(21, "staff-chat"),
+                in_staff(22, "staff-notes"),
+                in_staff(23, "staff-only"),
+                { "id": format!("{guild_id}24"), "name": "general", "type": 0, "position": 1 },
+            ],
+        }))
+        .unwrap()
+    }
+
+    /// An import of [`staffed`], signed and under way, with a bridge for each `bridged` channel.
+    struct Staffed {
+        importer: Arc<Importer>,
+        host: Arc<FakeHost>,
+        relay: MemoryRelay,
+        pool: Pool,
+        guild_id: String,
+        import_id: String,
+    }
+
+    impl Staffed {
+        async fn import(pool: &Pool, guild_id: String, bridged: &[u32]) -> Staffed {
+            let relay = MemoryRelay::new();
+            relay.gate_giftwraps();
+            let env = crate::env::PortalEnv::from_env(|k| match k {
+                "PORTAL_SEAL_KEY" => Some(SEAL_KEY.into()),
+                "DATABASE_URL" => Some("postgres://unused".into()),
+                "INVITE_BASE_URL" => Some("https://armada.example".into()),
+                _ => None,
+            })
+            .unwrap();
+            let wire = relay.clone();
+            let io = ImporterIo {
+                relays: Arc::new(move |_| Arc::new(wire.clone()) as Arc<dyn RelayLike>),
+                history: Arc::new(|_, _| Box::pin(async { Ok(Some(vec![])) })),
+                vet_relays: Arc::new(|_| Box::pin(async { Ok(()) })),
+                publish_retry: Duration::from_millis(5),
+                blobs: Arc::new(NoBlobs),
+            };
+            let host = FakeHost::new(pool, &relay);
+            let importer = Importer::new(pool.clone(), env, host.clone(), io);
+            let import_id: String = pool
+                .get()
+                .await
+                .unwrap()
+                .query_one(
+                    "INSERT INTO imports (owner_discord_id, discord_guild_id, plan) VALUES ($1, $1, $2) RETURNING import_id::text",
+                    &[&guild_id, &plan_json(&build_import_plan(&staffed(&guild_id)))],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            let owner = Keys::generate();
+            let toggles = (21..=24).map(|n| ChannelToggle { discord_id: format!("{guild_id}{n}"), bridge: Some(bridged.contains(&n)), ..Default::default() });
+            let body = PrepareBody {
+                owner_npub: Some(owner.public_key().to_hex()),
+                relays: Some(vec!["wss://relay.test".into()]),
+                channels: Some(toggles.collect()),
+                owner_salt: None,
+            };
+            let templates = importer.prepare(&import_id, &guild_id, body).await.unwrap().templates;
+            let signed = ConfirmBody { signed_events: Some(templates.iter().map(|t| sign(&t.template, &owner)).collect()), ..Default::default() };
+            importer.confirm(&import_id, &guild_id, signed).await.unwrap();
+            Staffed { importer, host, relay, pool: pool.clone(), guild_id, import_id }
+        }
+
+        /// The import once it ended.
+        async fn ended(&self) -> ImportRow {
+            for _ in 0..400 {
+                let row = self.importer.row(&self.import_id, None).await.unwrap().unwrap();
+                if matches!(row.status.as_str(), "done" | "failed") && self.importer.active_count() == 0 {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("the import didn't end");
+        }
+
+        /// Each bridge there is into a channel, by the channel's number.
+        async fn bridges(&self) -> Vec<(u32, String)> {
+            let rows = self.pool.get().await.unwrap().query("SELECT discord_channel_id, bridge_id::text FROM bridges WHERE discord_guild_id = $1 ORDER BY discord_channel_id, created_at", &[&self.guild_id]).await.unwrap();
+            rows.iter().map(|r| (r.get::<_, String>(0)[self.guild_id.len()..].parse().unwrap(), r.get(1))).collect()
+        }
+
+        /// The community as a member who joined by the import's invite reads it, and the ids
+        /// of its channels.
+        async fn read(&self, row: &ImportRow) -> (Arc<FoldedControl>, impl Fn(u32) -> String + use<>) {
+            let invite = unseal(SEAL_KEY, row.invite_url_sealed.as_deref().unwrap()).unwrap();
+            let joined = bridge::client::resolve_invite(&invite, &self.relay).await.unwrap().membership;
+            let folded = ConcordClient::new(joined, Arc::new(self.relay.clone()), Keys::generate()).sync_control().await.unwrap();
+            let (channels, guild_id) = (row.plan.channels.clone(), self.guild_id.clone());
+            let id = move |n: u32| channels.iter().find(|c| c.discord_id == format!("{guild_id}{n}")).unwrap().channel_id_hex.clone().unwrap();
+            (folded, id)
+        }
+
+        async fn clean_up(&self) {
+            let db = self.pool.get().await.unwrap();
+            db.execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&self.guild_id]).await.unwrap();
+            db.execute("DELETE FROM imports WHERE discord_guild_id = $1", &[&self.guild_id]).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bridge_is_let_into_a_private_channel_that_followed_its_category_and_into_no_other() {
+        let Some(pool) = test_pool().await else { return };
+        let import = Staffed::import(&pool, format!("10{}", std::process::id()), &[21, 22, 24]).await;
+        let row = import.ended().await;
+        assert_eq!((row.status.as_str(), row.status_detail.as_deref()), ("done", None));
+        assert_eq!(import.bridges().await.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [21, 22, 24]);
+        assert!(row.plan.channels.iter().all(|c| c.bridge_skipped.is_none()));
+
+        let (folded, id) = import.read(&row).await;
+        let bot = import.host.bot.public_key().to_hex();
+        let sees = |who: &str, n: u32| folded.channel_permissions(who, &id(n)) & perm::VIEW_CHANNEL != 0;
+        assert_eq!([21, 22, 23].map(|n| sees(&bot, n)), [true, true, false], "it is let into what is bridged alone");
+        // The Mods, whom only the category names, may do there what they may in what follows it.
+        let mods = folded.roster.roles.iter().find(|r| r.name == "Mods").unwrap();
+        let may = [21, 22, 23].map(|n| folded.roster.role_channel_permissions(mods, &id(n), true));
+        assert!(may[0] & perm::VIEW_CHANNEL != 0 && may.iter().all(|p| *p == may[0]), "{may:?}");
+        assert!(!sees(&Keys::generate().public_key().to_hex(), 21));
+        let staff = folded.categories.values().find(|c| c.name == "Staff").unwrap();
+        assert_eq!(folded.roster.syncs, HashMap::from([(id(23), staff.id_hex.clone())]));
+        import.clean_up().await;
     }
 
     #[test]

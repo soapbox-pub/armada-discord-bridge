@@ -89,10 +89,13 @@ never bridged without its community's consent.
   overwrites and syncs, private channels (sealed, keyed to the owner),
   read-only channels with their Writers ledger, forum and voice rooms — with
   genesis (metadata included, which Vector's join checks) signed by the owner's
-  own key in their browser, then backfill history. An import from before the
-  owner signed its genesis metadata is anchored the same way: the dashboard
-  asks its owner to sign the community's details, unchanged, so joining
-  clients can authenticate its invites (CORD-05 §1).
+  own key in their browser, then backfill history. A private channel that is
+  bridged takes its category's permissions as its own rather than following it:
+  the bridge's bot is let into that channel alone, by an overwrite a channel
+  that follows its category would ignore. An import from before the owner signed
+  its genesis metadata is anchored the same way: the dashboard asks its owner to
+  sign the community's details, unchanged, so joining clients can authenticate
+  its invites (CORD-05 §1).
 
 Not yet: severance detection is partial (a Refounding that leaves the bridge
 out, or a Kick, pauses it; a ban without one, or a dissolution, doesn't yet);
