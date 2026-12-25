@@ -1506,11 +1506,12 @@ impl Importer {
                 if c.rotation_published_at.is_none() {
                     let rumors = concord::rekey::build_channel_rotation(op, &id, 1, 0, &root, &key, std::slice::from_ref(&community.owner), now_ms(), Some(&vac))?;
                     let address: StreamKey = (&concord::derive::channel_rekey_group_key(&root, &id, 1)).into();
+                    let plane: StreamKey = (&community.access_plane(&id)).into();
+                    relays.register_auth_keys(stream_keys(&[address.clone(), plane.clone()]));
                     for rumor in rumors {
                         let wrap = seal_and_wrap(&rumor, Plane::Rekey, &address, op, WrapOptions::default())?;
                         self.publish_verified(relays, &wrap, &format!("key rotation for #{}", c.name)).await?;
                     }
-                    let plane: StreamKey = (&community.access_plane(&id)).into();
                     for rumor in concord::delivery::build_access_deliveries(op, &id, 1, &key, std::slice::from_ref(&community.owner), now_ms() / 1000)? {
                         let wrap = seal_and_wrap(&rumor, Plane::Rekey, &plane, op, WrapOptions::default())?;
                         self.publish_verified(relays, &wrap, &format!("the owner's key for #{}", c.name)).await?;
@@ -1614,6 +1615,7 @@ impl Importer {
             .filter_map(|w| Some((w.clone(), sign_writer_cert(certifier.secret_key(), &cert_digest(&cid, &id, 1, &hex32(w)?)))))
             .collect();
         let plane: StreamKey = (&community.access_plane(&id)).into();
+        relays.register_auth_keys(stream_keys(std::slice::from_ref(&plane)));
         let at = now / 1000;
         let writer_scope = concord::derive::writer_scope(&id);
         let mut rumors = build_writer_deliveries(op, &writer_scope, 1, &writer_secret, &writers, at, &WriterDelivery { writer: Some(writer_pk), certs, mint: true, ..Default::default() })?;
@@ -2063,11 +2065,9 @@ impl Importer {
     /// overwrite lets the bridge's npub view and post, and an access delivery
     /// hands it the key, which it takes at every start. Rotations it follows
     /// at its next start too.
-    async fn admit_bridge_to_private_channel(&self, community: &Membership, op: &Keys, plan: &ImportPlan, i: usize, bridge_pk: &str) -> anyhow::Result<()> {
+    async fn admit_bridge_to_private_channel(&self, relays: &dyn RelayLike, community: &Membership, op: &Keys, plan: &ImportPlan, i: usize, bridge_pk: &str) -> anyhow::Result<()> {
         let channel = &plan.channels[i];
         let control = community.control_write_stream().context("the portal does not hold this community's control key")?;
-        let relays = (self.io.relays)(community.relays.clone());
-        relays.register_auth_keys(stream_keys(&community.control_streams()));
         let vac = Self::op_vac(community, op, plan)?;
         let op_pk = op.public_key().to_hex();
         if plan.checkpoints.ranked {
@@ -2079,12 +2079,13 @@ impl Importer {
             let ow = concord::roles::Overwrite { scope: scope.clone(), target: concord::roles::OverwriteTarget::Member(bridge_pk.to_owned()), allow: lets_in, deny: 0 };
             let eid = concord::roster::overwrite_locator(&community.id(), &ow.scope, &ow.target).context("overwrite coordinate")?;
             let e = seal_edition(&build_edition_rumor(concord::roster::VSK_ACL, &eid, concord::roster::overwrite_to_json(&ow), &op_v1), &control, op)?;
-            self.publish_verified(relays.as_ref(), &e, &format!("bridge access to #{}", channel.name)).await?;
+            self.publish_verified(relays, &e, &format!("bridge access to #{}", channel.name)).await?;
             let id = hex32(&scope).context("channel id")?;
             let plane: StreamKey = (&community.access_plane(&id)).into();
+            relays.register_auth_keys(stream_keys(std::slice::from_ref(&plane)));
             for r in concord::delivery::build_access_deliveries(op, &id, 1, &self.channel_key(channel)?, &[bridge_pk.to_owned()], now_ms() / 1000)? {
                 let wrap = seal_and_wrap(&r, Plane::Rekey, &plane, op, WrapOptions::default())?;
-                self.publish_verified(relays.as_ref(), &wrap, &format!("bridge key for #{}", channel.name)).await?;
+                self.publish_verified(relays, &wrap, &format!("bridge key for #{}", channel.name)).await?;
             }
             return Ok(());
         }
@@ -2104,6 +2105,10 @@ impl Importer {
         self.set_status(import_id, "wiring", None).await?;
         let row = self.row(import_id, None).await?.context("import row vanished")?;
         let invite_url = unseal(&self.env.seal_key_hex, row.invite_url_sealed.as_deref().context("import lost its invite URL before wiring")?)?;
+        // One set of connections for every channel: a relay that is down costs its
+        // connect timeout once, not once each.
+        let relays = (self.io.relays)(community.relays.clone());
+        relays.register_auth_keys(stream_keys(&community.control_streams()));
         for i in 0..plan.channels.len() {
             let c = &plan.channels[i];
             if !c.selected || !c.bridge || !c.bridgeable || c.bridge_id.is_some() {
@@ -2150,7 +2155,7 @@ impl Importer {
             let provisioned = self.host.provision_imported(&bridge, plan.channels[i].is_private() && !plan.checkpoints.ranked).await?;
             if plan.channels[i].is_private() && plan.channels[i].key_sealed.is_some() {
                 let pk = provisioned.primary_pk.clone().context("provisioned bridge has no primary key")?;
-                self.admit_bridge_to_private_channel(community, op, plan, i, &pk).await?;
+                self.admit_bridge_to_private_channel(relays.as_ref(), community, op, plan, i, &pk).await?;
             }
             // Resolving the invite inside start races relay propagation of the
             // fresh bundle; a couple of spaced retries absorb that.
