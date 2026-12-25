@@ -51,7 +51,7 @@ use crate::import_plan::{
     ALL_MAPPED, ChannelKind, EventTemplate, HISTORY_MESSAGE_CAP, ImportPlan, OwnerSignPurpose, OwnerSignTemplate, PlannedChannel, PlannedEmoji,
     PlannedOverwrite, PlannedTarget, PrivatePackTemplate, SignedSeal, build_import_plan,
 };
-use crate::manager::{BRIDGE_COLUMNS, BridgeManager, BridgeRow};
+use crate::manager::{BRIDGE_COLUMNS, BridgeManager, BridgeRow, ChannelNotFound};
 use crate::relay_guard::assert_public_relays;
 use crate::seal::{seal, unseal};
 
@@ -274,6 +274,8 @@ struct CommunitySecrets {
 pub trait BridgeHost: Send + Sync {
     async fn provision_imported(&self, row: &BridgeRow, own_bot: bool) -> anyhow::Result<BridgeRow>;
     async fn start_imported(&self, row: &BridgeRow) -> anyhow::Result<()>;
+    /// Go on trying to start a bridge that [`BridgeHost::start_imported`] couldn't.
+    fn start_later(&self, bridge_id: &str);
     async fn resync_for(&self, discord_channel_id: &str) -> anyhow::Result<()>;
     fn channel_known(&self, discord_channel_id: &str, concord_channel_id_hex: &str) -> bool;
     fn router_for(&self, discord_channel_id: &str) -> Option<(Arc<BridgeRouter>, ChannelLink)>;
@@ -286,6 +288,9 @@ impl BridgeHost for BridgeManager {
     }
     async fn start_imported(&self, row: &BridgeRow) -> anyhow::Result<()> {
         BridgeManager::start_imported(self, row).await
+    }
+    fn start_later(&self, bridge_id: &str) {
+        BridgeManager::start_later(self, bridge_id)
     }
     async fn resync_for(&self, discord_channel_id: &str) -> anyhow::Result<()> {
         BridgeManager::resync_for(self, discord_channel_id).await
@@ -2105,6 +2110,43 @@ impl Importer {
         relays.publish(&concord::direct_invite::send(&bundle, op, &PublicKey::from_hex(bridge_pk)?, None)?).await
     }
 
+    /// The bridge to wire a planned channel with: the one an earlier run couldn't
+    /// start, or a new one. `None` where another already mirrors its Discord channel:
+    /// one live bridge each is a database invariant (migration 017), so activating a
+    /// second would throw and take the import down.
+    async fn bridge_for(&self, import: &ImportRow, invite_url: &str, community: &Membership, plan: &ImportPlan, c: &PlannedChannel) -> anyhow::Result<Option<BridgeRow>> {
+        let db = self.pool.get().await?;
+        let sql = format!("SELECT {BRIDGE_COLUMNS} FROM bridges WHERE discord_channel_id = $1 AND status IN ('pending_confirm', 'active')");
+        if let Some(live) = db.query_opt(&sql, &[&c.discord_id]).await? {
+            let live = BridgeRow::from_row(&live);
+            let ours = live.status == "active" && live.community_id.as_ref() == Some(&community.community_id) && live.concord_channel_id == c.channel_id_hex;
+            return Ok(ours.then_some(live));
+        }
+        let sql = format!(
+            "INSERT INTO bridges (owner_discord_id, status, invite_url_sealed, community_id, community_name,
+               discord_guild_id, discord_channel_id, concord_channel_id)
+             VALUES ($1, 'draft', $2, $3, $4, $5, $6, $7) RETURNING {BRIDGE_COLUMNS}"
+        );
+        let inserted = db
+            .query_one(
+                &sql,
+                &[
+                    &import.owner_discord_id,
+                    &seal(&self.env.seal_key_hex, invite_url)?,
+                    &community.community_id,
+                    &plan.community_name,
+                    &import.discord_guild_id,
+                    &c.discord_id,
+                    &c.channel_id_hex,
+                ],
+            )
+            .await?;
+        drop(db);
+        // Mint the identity first, so a private channel's key can reach it
+        // before it boots — key intake happens once, at start.
+        self.host.provision_imported(&BridgeRow::from_row(&inserted), c.is_private() && !plan.checkpoints.ranked).await.map(Some)
+    }
+
     /// Create and activate a bridges row per selected text channel, with no
     /// consent gate: the portal custodially owns the community it just minted.
     async fn wire_bridges(&self, import_id: &str, community: &Membership, op: &Keys, plan: &mut ImportPlan) -> anyhow::Result<()> {
@@ -2121,47 +2163,16 @@ impl Importer {
                 continue;
             }
             let discord_id = c.discord_id.clone();
-            let db = self.pool.get().await?;
-            // A channel someone already bridged by hand: one live bridge per
-            // Discord channel is a database invariant (migration 017), so a
-            // second activation would throw and take the import down. Note it
-            // and move on; the owner can unlink the old bridge and re-run.
-            let claimed = db
-                .query_opt("SELECT 1 FROM bridges WHERE discord_channel_id = $1 AND status IN ('pending_confirm', 'active')", &[&discord_id])
-                .await?;
-            if claimed.is_some() {
+            let Some(bridge) = self.bridge_for(&row, &invite_url, community, plan, c).await? else {
+                // Someone already bridged it by hand. Note it and move on; the
+                // owner can unlink the old bridge and re-run.
                 plan.channels[i].bridge_skipped = Some("another bridge already mirrors this Discord channel".into());
                 self.save_plan(import_id, plan).await?;
                 continue;
-            }
-            let sql = format!(
-                "INSERT INTO bridges (owner_discord_id, status, invite_url_sealed, community_id, community_name,
-                   discord_guild_id, discord_channel_id, concord_channel_id)
-                 VALUES ($1, 'draft', $2, $3, $4, $5, $6, $7) RETURNING {BRIDGE_COLUMNS}"
-            );
-            let inserted = db
-                .query_one(
-                    &sql,
-                    &[
-                        &row.owner_discord_id,
-                        &seal(&self.env.seal_key_hex, &invite_url)?,
-                        &community.community_id,
-                        &plan.community_name,
-                        &row.discord_guild_id,
-                        &discord_id,
-                        &plan.channels[i].channel_id_hex,
-                    ],
-                )
-                .await?;
-            drop(db);
-            let bridge = BridgeRow::from_row(&inserted);
-
-            // Mint the identity first, so a private channel's key can reach it
-            // before it boots — key intake happens once, at start.
-            let provisioned = self.host.provision_imported(&bridge, plan.channels[i].is_private() && !plan.checkpoints.ranked).await?;
-            if plan.channels[i].is_private() && plan.channels[i].key_sealed.is_some() {
-                let pk = provisioned.primary_pk.clone().context("provisioned bridge has no primary key")?;
-                self.admit_bridge_to_private_channel(relays.as_ref(), community, op, plan, i, &pk).await?;
+            };
+            if c.is_private() && c.key_sealed.is_some() {
+                let pk = bridge.primary_pk.as_deref().context("provisioned bridge has no primary key")?;
+                self.admit_bridge_to_private_channel(relays.as_ref(), community, op, plan, i, pk).await?;
             }
             // Resolving the invite inside start races relay propagation of the
             // fresh bundle; a couple of spaced retries absorb that.
@@ -2170,7 +2181,7 @@ impl Importer {
                 if attempt > 0 {
                     tokio::time::sleep(self.io.publish_retry * 2).await;
                 }
-                match self.host.start_imported(&provisioned).await {
+                match self.host.start_imported(&bridge).await {
                     Ok(()) => {
                         last_error = None;
                         break;
@@ -2179,9 +2190,19 @@ impl Importer {
                 }
             }
             if let Some(error) = last_error {
-                return Err(error);
+                self.host.start_later(&bridge.bridge_id);
+                // This channel's own trouble, which stops no other's bridge. Anything
+                // else would, so the import stops there, for its owner to retry.
+                if !error.is::<ChannelNotFound>() {
+                    return Err(error);
+                }
+                tracing::warn!(import = %import_id, bridge = %bridge.bridge_id, channel = %c.name, "a bridge can't read its channel; going on without it");
+                plan.channels[i].bridge_skipped = Some("its bridge can't read this channel yet; the portal keeps trying".into());
+                self.save_plan(import_id, plan).await?;
+                continue;
             }
-            plan.channels[i].bridge_id = Some(bridge.bridge_id.clone());
+            plan.channels[i].bridge_id = Some(bridge.bridge_id);
+            plan.channels[i].bridge_skipped = None;
             // Wait until the running bridge's fold contains this channel, so the
             // backfill that follows doesn't skip every message.
             let channel_id = plan.channels[i].channel_id_hex.clone().unwrap_or_default();
@@ -2229,11 +2250,15 @@ mod tests {
         pool: Pool,
         relay: MemoryRelay,
         bot: Keys,
+        /// Discord channels whose bridge fails to start, and why.
+        failing: Mutex<HashMap<String, fn() -> anyhow::Error>>,
+        /// The bridges left to the portal to start.
+        left: Mutex<Vec<String>>,
     }
 
     impl FakeHost {
         fn new(pool: &Pool, relay: &MemoryRelay) -> Arc<FakeHost> {
-            Arc::new(FakeHost { pool: pool.clone(), relay: relay.clone(), bot: Keys::generate() })
+            Arc::new(FakeHost { pool: pool.clone(), relay: relay.clone(), bot: Keys::generate(), failing: Mutex::default(), left: Mutex::default() })
         }
     }
 
@@ -2248,12 +2273,18 @@ mod tests {
             Ok(crate::manager::bridge_by_id(&self.pool, &row.bridge_id).await?.unwrap())
         }
         async fn start_imported(&self, row: &BridgeRow) -> anyhow::Result<()> {
+            if let Some(why) = lock(&self.failing).get(row.discord_channel_id.as_deref().unwrap()) {
+                return Err(why());
+            }
             let invite = unseal(SEAL_KEY, row.invite_url_sealed.as_deref().unwrap())?;
             let joined = bridge::client::resolve_invite(&invite, &self.relay).await?.membership;
             let client = ConcordClient::new(joined.clone(), Arc::new(self.relay.clone()), self.bot.clone());
             let folded = client.sync_control().await?;
             client.set_community(bridge::key_intake::intake_access_keys(&self.relay, &self.bot, &joined, &folded).await.community);
-            client.channel(row.concord_channel_id.as_deref().unwrap()).map(drop).context("concord channel not found")
+            client.channel(row.concord_channel_id.as_deref().unwrap()).map(drop).ok_or_else(|| ChannelNotFound.into())
+        }
+        fn start_later(&self, bridge_id: &str) {
+            lock(&self.left).push(bridge_id.to_owned());
         }
         async fn resync_for(&self, _: &str) -> anyhow::Result<()> {
             Ok(())
@@ -2844,6 +2875,9 @@ mod tests {
         .unwrap()
     }
 
+    /// A channel, by its number, whose bridge doesn't start, and why.
+    type Failing = (u32, fn() -> anyhow::Error);
+
     /// An import of [`staffed`], signed and under way, with a bridge for each `bridged` channel.
     struct Staffed {
         importer: Arc<Importer>,
@@ -2855,7 +2889,7 @@ mod tests {
     }
 
     impl Staffed {
-        async fn import(pool: &Pool, guild_id: String, bridged: &[u32]) -> Staffed {
+        async fn import(pool: &Pool, guild_id: String, bridged: &[u32], failing: &[Failing]) -> Staffed {
             let relay = MemoryRelay::new();
             relay.gate_giftwraps();
             let env = crate::env::PortalEnv::from_env(|k| match k {
@@ -2874,6 +2908,7 @@ mod tests {
                 blobs: Arc::new(NoBlobs),
             };
             let host = FakeHost::new(pool, &relay);
+            *lock(&host.failing) = failing.iter().map(|(n, why)| (format!("{guild_id}{n}"), *why)).collect();
             let importer = Importer::new(pool.clone(), env, host.clone(), io);
             let import_id: String = pool
                 .get()
@@ -2939,7 +2974,7 @@ mod tests {
     #[tokio::test]
     async fn a_bridge_is_let_into_a_private_channel_that_followed_its_category_and_into_no_other() {
         let Some(pool) = test_pool().await else { return };
-        let import = Staffed::import(&pool, format!("10{}", std::process::id()), &[21, 22, 24]).await;
+        let import = Staffed::import(&pool, format!("10{}", std::process::id()), &[21, 22, 24], &[]).await;
         let row = import.ended().await;
         assert_eq!((row.status.as_str(), row.status_detail.as_deref()), ("done", None));
         assert_eq!(import.bridges().await.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [21, 22, 24]);
@@ -2956,6 +2991,39 @@ mod tests {
         assert!(!sees(&Keys::generate().public_key().to_hex(), 21));
         let staff = folded.categories.values().find(|c| c.name == "Staff").unwrap();
         assert_eq!(folded.roster.syncs, HashMap::from([(id(23), staff.id_hex.clone())]));
+        import.clean_up().await;
+    }
+
+    #[tokio::test]
+    async fn a_bridge_that_does_not_start_is_left_to_the_portal_and_stops_no_other() {
+        let Some(pool) = test_pool().await else { return };
+        let unread: Failing = (21, || ChannelNotFound.into());
+        let import = Staffed::import(&pool, format!("11{}", std::process::id()), &[21, 22, 24], &[unread]).await;
+        let row = import.ended().await;
+        let bridges = import.bridges().await;
+        assert_eq!((row.status.as_str(), bridges.len()), ("done", 3));
+        assert_eq!(*lock(&import.host.left), std::slice::from_ref(&bridges[0].1));
+        let of = |name: &str| row.plan.channels.iter().find(|c| c.name == name).unwrap();
+        assert!(of("staff-chat").bridge_id.is_none() && of("staff-chat").bridge_skipped.is_some());
+        assert!([of("staff-notes"), of("general")].iter().all(|c| c.bridge_id.is_some() && c.bridge_skipped.is_none()));
+        import.clean_up().await;
+
+        // What would stop every other too stops the import, whose retry goes on with the
+        // bridge it made. #general, in no category, comes before #staff-chat.
+        let offline: Failing = (21, || anyhow::anyhow!("no relay answered"));
+        let import = Staffed::import(&pool, format!("12{}", std::process::id()), &[21, 22, 24], &[offline]).await;
+        let row = import.ended().await;
+        assert_eq!((row.status.as_str(), row.status_detail.as_deref()), ("failed", Some("no relay answered")));
+        let [chat, general] = import.bridges().await.try_into().unwrap();
+        assert_eq!((chat.0, general.0), (21, 24));
+        assert_eq!(*lock(&import.host.left), std::slice::from_ref(&chat.1));
+        lock(&import.host.failing).clear();
+        import.importer.retry(&import.import_id, &import.guild_id).await.unwrap();
+        let row = import.ended().await;
+        assert_eq!(row.status, "done");
+        let [chat_now, notes, general_now] = import.bridges().await.try_into().unwrap();
+        assert_eq!((chat_now, notes.0, general_now), (chat, 22, general));
+        assert!(row.plan.channels.iter().all(|c| c.bridge_skipped.is_none()));
         import.clean_up().await;
     }
 

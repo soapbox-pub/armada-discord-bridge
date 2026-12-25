@@ -245,6 +245,12 @@ pub struct BotRemoved;
 #[error("a Refounding removed this bridge from its Armada community")]
 pub struct RefoundedOut;
 
+/// The community's fold doesn't have a bridge's channel, or it is private and the
+/// bridge's bot was handed no key to it.
+#[derive(Debug, thiserror::Error)]
+#[error("concord channel not found (deleted, or key not held)")]
+pub struct ChannelNotFound;
+
 const REFOUNDED_OUT_DETAIL: &str =
     "A Refounding in the Armada community left this bridge out (a moderator removed it). Re-invite the bridge in Armada, then resume it.";
 
@@ -933,7 +939,17 @@ impl BridgeManager {
 
     /// Start an already-provisioned bridge. Safe to retry: `start` is idempotent.
     pub async fn start_imported(&self, row: &BridgeRow) -> anyhow::Result<()> {
-        self.start(row).await
+        self.start(row).await?;
+        // As it stands now: one left to `start_later` may have gone on failing since `row` was read.
+        if let Ok(Some(row)) = bridge_by_id(&self.pool, &row.bridge_id).await {
+            self.clear_start_failure(&row).await;
+        }
+        Ok(())
+    }
+
+    /// Go on trying to start a bridge that `start_imported` couldn't, as any that is to run.
+    pub fn start_later(&self, bridge_id: &str) {
+        self.schedule_start_retry(bridge_id, 0);
     }
 
     fn start<'a>(&'a self, row: &'a BridgeRow) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
@@ -1060,7 +1076,7 @@ impl BridgeManager {
                 client.channel(channel_id)
             }
         }
-        .context("concord channel not found (deleted, or key not held)")?;
+        .ok_or(ChannelNotFound)?;
 
         // Refresh display names each start, so renames heal. A failed lookup is
         // None, and writing None over a correct name blanked the dashboard on
@@ -1917,12 +1933,7 @@ impl BridgeManager {
             match self.start(&row).await {
                 // Stopped while it started, or to start anew.
                 Ok(()) if !self.is_live(&row.bridge_id) => {}
-                Ok(()) => {
-                    // Started: failing to clear the marker is not a failed start.
-                    if let Err(error) = self.clear_start_failure(&row).await {
-                        tracing::warn!(bridge = %row.bridge_id, error = %format!("{error:#}"), "could not clear start-failure marker");
-                    }
-                }
+                Ok(()) => self.clear_start_failure(&row).await,
                 Err(error) if error.is::<BotRemoved>() => {
                     if let Err(error) = self.pause_bot_removed(&row.bridge_id, &row.status).await {
                         tracing::error!(bridge = %row.bridge_id, error = %format!("{error:#}"), "could not pause a bridge whose server removed the bot");
@@ -2168,21 +2179,19 @@ impl BridgeManager {
         }
     }
 
-    async fn clear_start_failure(&self, row: &BridgeRow) -> anyhow::Result<()> {
+    /// Forget that `row`, which started, was failing to. Failing at this is not a failed
+    /// start, so it is only logged.
+    async fn clear_start_failure(&self, row: &BridgeRow) {
         self.cancel_start_retry(&row.bridge_id);
         if row.options.get("startFailedAt").is_none() {
-            return Ok(());
+            return;
         }
         tracing::info!(bridge = %row.bridge_id, "recovered from failing start");
-        self.pool
-            .get()
-            .await?
-            .execute(
-                "UPDATE bridges SET options = options - 'startFailedAt', status_detail = NULL, updated_at = now() WHERE bridge_id = ($1::text)::uuid",
-                &[&row.bridge_id],
-            )
-            .await?;
-        Ok(())
+        let sql = "UPDATE bridges SET options = options - 'startFailedAt', status_detail = NULL, updated_at = now() WHERE bridge_id = ($1::text)::uuid";
+        let cleared = async { anyhow::Ok(self.pool.get().await?.execute(sql, &[&row.bridge_id]).await?) };
+        if let Err(error) = cleared.await {
+            tracing::warn!(bridge = %row.bridge_id, error = %format!("{error:#}"), "could not clear start-failure marker");
+        }
     }
 
     async fn mark_severed(&self, bridge_id: &str, detail: &str) -> anyhow::Result<()> {
@@ -2736,6 +2745,26 @@ mod tests {
         drop(held);
         second.await.unwrap();
         assert!(Arc::ptr_eq(&lock(&mgr.running)[&id], &rb));
+
+        pool.get().await.unwrap().execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bridge_its_import_starts_after_all_is_failing_no_more() {
+        let Some(pool) = test_pool().await else { return };
+        let mgr = BridgeManager::new(pool.clone(), env());
+        let guild = format!("13{}", std::process::id());
+        let id = insert_bridge(&pool, &guild, &format!("{guild}1"), "active").await;
+        // The import read it before a retry of the portal's own failed.
+        let row = bridge_by_id(&pool, &id).await.unwrap().unwrap();
+        mgr.handle_start_failure(&row, "no key yet", 0).await.unwrap();
+        assert!(lock(&mgr.start_retries).contains_key(&id));
+        let rb = running(&mgr, &id, Arc::default()).await;
+        lock(&mgr.running).insert(id.clone(), rb);
+        mgr.start_imported(&row).await.unwrap();
+        let now = bridge_by_id(&pool, &id).await.unwrap().unwrap();
+        assert_eq!((now.status_detail, now.options.get("startFailedAt")), (None, None));
+        assert!(!lock(&mgr.start_retries).contains_key(&id));
 
         pool.get().await.unwrap().execute("DELETE FROM bridges WHERE discord_guild_id = $1", &[&guild]).await.unwrap();
     }
